@@ -30,6 +30,7 @@ import {
 	type TuiMouseEvent,
 	Key,
 	matchesKey,
+	renderFakeCursor,
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
@@ -279,9 +280,16 @@ export class TerminalComponent implements Component, Focusable {
 		const cursorIdx = this.cursor - start;
 
 		const head = this.theme.style(prompt, { fg: "accent", bold: true });
-		const body = shown.slice(0, cursorIdx) + CURSOR_MARKER + shown.slice(cursorIdx);
-		// 手动补齐,避免 CURSOR_MARKER 被截断逻辑触碰。
-		const pad = Math.max(0, inner - visibleWidth(prompt) - visibleWidth(shown));
+		// 双标记，同 pi-tui Editor：CURSOR_MARKER 让 TUI 把硬件光标移到这里（IME 候选窗定位），
+		// renderFakeCursor 画反显块；硬件光标隐藏时它就是可见插入点，显示时会被 TUI 去掉以免重影。
+		const before = shown.slice(0, cursorIdx);
+		const after = shown.slice(cursorIdx);
+		const step = after.length ? ((after.codePointAt(0) ?? 0) > 0xffff ? 2 : 1) : 0;
+		const cursorCell = after ? renderFakeCursor(after.slice(0, step)) : renderFakeCursor(" ");
+		const body = before + CURSOR_MARKER + cursorCell + after.slice(step);
+		// 手动补齐,避免 CURSOR_MARKER/假光标标记被截断逻辑触碰。
+		// 光标落在末尾时补了一个高亮空格，列宽需 +1。
+		const pad = Math.max(0, inner - visibleWidth(prompt) - visibleWidth(shown) - (after ? 0 : 1));
 		return this.border("│") + head + body + " ".repeat(pad) + this.border("│");
 	}
 
