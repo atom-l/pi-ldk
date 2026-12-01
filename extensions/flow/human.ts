@@ -2,6 +2,7 @@ import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Key, matchesKey, truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { Draft, FOLLOWUP_GUIDE, formParams, parseForm } from '../reply-form/model.ts';
 import { createReplyUI } from '../reply-form/ui.ts';
+import type { FileAutocompleteSource } from '../reply-form/autocomplete.ts';
 import type { Bag } from './contract.ts';
 import { clean } from './graph-lines.ts';
 import type { FlowLocalTool } from './runtime-types.ts';
@@ -81,6 +82,8 @@ const dismissed = () =>
  * Runner owns gate identities: abort this request on cancellation, branch reset
  * or resolution via another route. Never translate a dismissal into a route. */
 export class FlowHumanUI {
+	constructor(private readonly autocomplete?: FileAutocompleteSource) {}
+
 	private busy = false;
 	private waiting = new Set<() => void>();
 
@@ -181,7 +184,7 @@ export class FlowHumanUI {
 								return createReplyUI(tui, theme, draft, done, kb, {
 									contextLabel: label(scope),
 									escapeLabel: '取消提问',
-								});
+								}, this.autocomplete?.get());
 							},
 							{ blocked: { kind: 'question', message: '等待填写 Flow Action 回复表单' } },
 						);

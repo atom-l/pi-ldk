@@ -10,6 +10,7 @@ import { Caller } from './caller.ts';
 import { FlowKnowledge } from './knowledge.ts';
 import { FlowHumanUI } from './human.ts';
 import { FlowHostRelay } from './host-relay.ts';
+import { fileAutocompleteSource } from '../reply-form/autocomplete.ts';
 
 type Phase = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 type Summary = {
@@ -47,7 +48,8 @@ const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export function runBook(pi: ExtensionAPI) {
 	const live = new Map<string, Live>();
 	const views = presentation();
-	const human = new FlowHumanUI();
+	const autocomplete = fileAutocompleteSource();
+	const human = new FlowHumanUI(autocomplete);
 	let hidden = new Set<string>();
 	// Only declaration names: never import the outer prompt or messages into an Action.
 	pi.on('before_agent_start', (e) => {
@@ -69,7 +71,10 @@ export function runBook(pi: ExtensionAPI) {
 			l.relay?.close();
 		}
 	}
-	pi.on('session_start', (_event, ctx) => reset(ctx));
+	pi.on('session_start', (_event, ctx) => {
+		reset(ctx);
+		autocomplete.capture(ctx);
+	});
 	pi.on('session_tree', (_event, ctx) => reset(ctx));
 	pi.on('session_shutdown', () => reset());
 

@@ -8,6 +8,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
+	type AutocompleteProvider,
 	type Component,
 	type EditorTheme,
 	type Focusable,
@@ -57,6 +58,7 @@ export function createReplyUI(
 	keybindings: KeybindingsManager,
 	// Embedded requests may dismiss instead of handing control to the main chat editor.
 	presentation?: { contextLabel: string; escapeLabel: string },
+	autocompleteProvider?: AutocompleteProvider,
 ): Component & Focusable {
 	const { questions, title } = draft.form;
 	const escapeLabel = presentation?.escapeLabel ?? '手写';
@@ -93,6 +95,7 @@ export function createReplyUI(
 		editorPristine = true;
 		const e = new Editor(tui, editorTheme);
 		e.disableSubmit = true;
+		if (autocompleteProvider) e.setAutocompleteProvider(autocompleteProvider);
 		e.focused = focused;
 		const value = draft.value(index);
 		e.setText(typeof value === 'string' ? value : '');
@@ -170,7 +173,9 @@ export function createReplyUI(
 			return;
 		}
 		if (escape) {
-			if (page === 'reset') page = resetFrom;
+			// An open file picker owns the first Escape, just like Pi's editor.
+			if (page === 'question' && editor?.capturesViewportInput) editor.handleInput(data);
+			else if (page === 'reset') page = resetFrom;
 			else end('manual');
 			return;
 		}
@@ -218,8 +223,11 @@ export function createReplyUI(
 		if (editor) {
 			// Editor.setText(prefill) creates an undo entry; it is not a user edit.
 			if (editorPristine && keybindings.matches(data, 'tui.editor.undo')) return;
-			if (enter) editor.insertTextAtCursor('\n');
-			else editor.handleInput(data);
+			if (enter) {
+				// Select an open @ suggestion without inserting a form newline.
+				if (editor.capturesViewportInput) editor.handleInput(data);
+				else editor.insertTextAtCursor('\n');
+			} else editor.handleInput(data);
 			return;
 		}
 		const q = questions[index],

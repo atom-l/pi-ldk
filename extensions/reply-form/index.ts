@@ -2,6 +2,7 @@ import type { AgentToolResult, ExtensionAPI } from '@earendil-works/pi-coding-ag
 import { Text } from '@earendil-works/pi-tui';
 import { Draft, FOLLOWUP_GUIDE, FORM_LABEL, formParams, parseForm, type Answer, type Form } from './model.ts';
 import { createReplyUI } from './ui.ts';
+import { fileAutocompleteSource } from './autocomplete.ts';
 
 // Pi omits its standard tools/rules sections when a custom system prompt is used.
 // A small, TUI-only section keeps the decision rule visible without changing the loadout.
@@ -38,6 +39,7 @@ function written(form: Form, status: 'manual' | 'unavailable') {
 const interrupted = () => result(`${FORM_LABEL}已中断；没有提交任何回答。`, { status: 'interrupted' }, true);
 
 export default function replyFormExtension(pi: ExtensionAPI) {
+	const autocomplete = fileAutocompleteSource();
 	let active: AbortController | undefined;
 	let awaitingWritten = false;
 	const reset = () => {
@@ -46,7 +48,10 @@ export default function replyFormExtension(pi: ExtensionAPI) {
 		awaitingWritten = false;
 		previous?.abort();
 	};
-	pi.on('session_start', reset);
+	pi.on('session_start', (_event, ctx) => {
+		reset();
+		autocomplete.capture(ctx);
+	});
 	pi.on('session_shutdown', reset);
 	pi.on('session_tree', reset);
 	pi.on('before_agent_start', (event, ctx) => {
@@ -100,7 +105,7 @@ export default function replyFormExtension(pi: ExtensionAPI) {
 							done('interrupted');
 							return { render: () => [], invalidate() {} };
 						}
-						return createReplyUI(tui, theme, draft, done, kb);
+						return createReplyUI(tui, theme, draft, done, kb, undefined, autocomplete.get());
 					},
 					{ blocked: { kind: 'question', message: `等待填写${FORM_LABEL}` } },
 				);
