@@ -420,7 +420,11 @@ function renderAssignments(sub: SubSessionState): string {
 }
 
 /** 把若干 trace 渲染成用户可读的内部会话记录(带 ANSI 语义色)。 */
-function renderTraceSteps(traces: readonly AgentTrace[], theme: Theme): string {
+function renderTraceSteps(
+	traces: readonly AgentTrace[],
+	theme: Theme,
+	displayModel: (modelKey: string) => string = (modelKey) => modelKey,
+): string {
 	if (traces.length === 0) return theme.fg("muted", "(暂无内部会话记录)");
 	const lines: string[] = [];
 	for (const tr of traces) {
@@ -428,7 +432,7 @@ function renderTraceSteps(traces: readonly AgentTrace[], theme: Theme): string {
 		const status =
 			tr.status === "running" ? theme.fg("warning", "运行中") : tr.status === "error" ? theme.fg("error", "error") : theme.fg("success", "done");
 		lines.push(theme.fg("toolTitle", theme.bold(`━━ ${tr.label} · ${tr.agent} ━━`)));
-		lines.push(theme.fg("dim", `  model ${tr.model} · sub ${tr.sub} #${tr.round} · ${status} ${elapsed.toFixed(1)}s`));
+		lines.push(theme.fg("dim", `  model ${displayModel(tr.model)} · sub ${tr.sub} #${tr.round} · ${status} ${elapsed.toFixed(1)}s`));
 		let shown = 0;
 		for (const step of tr.steps) {
 			if (shown++ >= TRACE_RENDER_STEPS) {
@@ -562,6 +566,18 @@ function formatCapabilities(caps: Capabilities | undefined): string {
 	return dims.map((dim) => `${dim}:${caps[dim]}`).join(" ");
 }
 
+/** Display-only formatting. Never use friendly names for model resolution or requests. */
+function displayModelName(model: Pick<Model<Api>, "id" | "name">): string {
+	return model.name || model.id;
+}
+
+function displayModelKey(registry: Pick<ExtensionContext["modelRegistry"], "find"> | undefined, key: string): string {
+	const slash = key.indexOf("/");
+	if (slash <= 0) return key;
+	const model = registry?.find(key.slice(0, slash), key.slice(slash + 1));
+	return model ? displayModelName(model) : key;
+}
+
 /** 模型卡片一行:provider/id + 关键元数据(模态/推理/窗口/价格)+ 能力评分。 */
 function formatModelCard(model: Model<Api>, capsMap: Map<string, Capabilities> = loadCapabilities()): string {
 	const bits: string[] = [];
@@ -616,6 +632,9 @@ export default function (pi: ExtensionAPI) {
 	const store = new InsightStore();
 	/** 当前工作模式(新会话默认 auto;resume / 分支切换时由 mode_set 操作重放恢复)。 */
 	let workMode: WorkMode = DEFAULT_WORK_MODE;
+	/** Latest host registry, used only to resolve display names for stored trace model keys. */
+	let displayRegistry: ExtensionContext["modelRegistry"] | undefined;
+	const displayTraceModel = (key: string) => displayModelKey(displayRegistry, key);
 
 	/** 工具主动记录经验的入口:先落会话 custom entry,再更新内存索引(重放时按同一管线重建)。 */
 	function recordInsights(records: InsightRecord[]): void {
@@ -759,6 +778,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function rebuildFromSession(ctx: ExtensionContext): void {
+		displayRegistry = ctx.modelRegistry;
 		// 分支切换/重入前先取消在飞后台作业,防止旧分支的轮次回写污染重建后的状态。
 		cancelAllJobs();
 		// 旧分支的在飞锁随分支一起作废:不清会让新分支的同名操作被旧锁串行化(且旧锁后续不再有意义)。
@@ -796,6 +816,7 @@ export default function (pi: ExtensionAPI) {
 		subs.clear();
 		store.clear();
 		locks.clear();
+		displayRegistry = undefined;
 		traceLog.length = 0;
 		traceSeq = 0;
 	});
@@ -1633,7 +1654,7 @@ export default function (pi: ExtensionAPI) {
 			roles.set(name, role);
 			persist({ op: "role_create", role });
 			return ok(
-				`Created role "${name}" (model ${role.config.model}, thinking ${role.config.thinkingLevel}, tools: ${toolNames.join(", ") || "none"}, maxTurns ${role.config.maxTurns}). Assign it to a sub-session to give it work.`,
+				`Created role "${name}" (model ${displayModelName(resolved.model)}, thinking ${role.config.thinkingLevel}, tools: ${toolNames.join(", ") || "none"}, maxTurns ${role.config.maxTurns}). Assign it to a sub-session to give it work.`,
 				{ action: "agent_create", role: summarizeRole(role) },
 			);
 		},
@@ -1681,7 +1702,7 @@ export default function (pi: ExtensionAPI) {
 			if (params.appendContext?.trim()) role.contexts.push(params.appendContext.trim());
 			role.updatedAt = Date.now();
 			persist({ op: "role_update", name: role.config.name, patch, appendContext: params.appendContext?.trim() || undefined });
-			return ok(`Updated role "${role.config.name}". Now: model ${role.config.model}, thinking ${role.config.thinkingLevel ?? "default"}, tools: ${role.config.tools.join(", ") || "none"}, maxTurns ${role.config.maxTurns}.`, {
+			return ok(`Updated role "${role.config.name}". Now: model ${displayModelKey(ctx.modelRegistry, role.config.model)}, thinking ${role.config.thinkingLevel ?? "default"}, tools: ${role.config.tools.join(", ") || "none"}, maxTurns ${role.config.maxTurns}.`, {
 				action: "agent_update",
 				role: summarizeRole(role),
 			});
@@ -1707,7 +1728,7 @@ export default function (pi: ExtensionAPI) {
 			lines.push(`Roles: ${roles.size}`);
 			for (const role of roles.values()) {
 				lines.push(
-					`  - ${role.config.name} · model ${role.config.model} · thinking ${role.config.thinkingLevel ?? "default"} · tools: ${role.config.tools.join(", ") || "none"} · maxTurns ${role.config.maxTurns} · ${formatUsage(role.usage)}`,
+					`  - ${role.config.name} · model ${displayModelKey(ctx.modelRegistry, role.config.model)} · thinking ${role.config.thinkingLevel ?? "default"} · tools: ${role.config.tools.join(", ") || "none"} · maxTurns ${role.config.maxTurns} · ${formatUsage(role.usage)}`,
 				);
 				lines.push(`      ${role.config.description}`);
 			}
@@ -1722,7 +1743,7 @@ export default function (pi: ExtensionAPI) {
 				lines.push("");
 				lines.push(`Available models ("provider/model-id", showing ${models.length}; 能力评分 1-100 = models.json 的 capabilities):`);
 				for (const model of models) lines.push(`  ${model}`);
-				if (ctx.model) lines.push(`Session model: ${ctx.model.provider}/${ctx.model.id} (default for new roles)`);
+				if (ctx.model) lines.push(`Session model: ${displayModelName(ctx.model)} (default for new roles)`);
 			}
 			return ok(lines.join("\n"), { action: "agent_list", roles: roleSummaries, subsessions: subSummaries, ...(includeModels ? { models } : {}) });
 		},
@@ -2360,14 +2381,14 @@ export default function (pi: ExtensionAPI) {
 					.join("\n");
 				const hint = traces.length ? theme.fg("muted", "▸ 点击 / ctrl+e 展开查看内部会话记录") : "";
 				if (options.isPartial) {
-					const live = traces.length ? `\n${renderTraceSteps(traces, theme)}` : "";
+					const live = traces.length ? `\n${renderTraceSteps(traces, theme, displayTraceModel)}` : "";
 					return new Text(`${theme.fg("warning", "⏳ 子会话运行中…")}${live}`, 0, 0);
 				}
 				if (!options.expanded) {
 					return new Text(`${contentText}${hint ? `\n${hint}` : ""}`, 0, 0);
 				}
 				const traceBlock = traces.length
-					? `\n\n${theme.fg("toolTitle", theme.bold("═══ 内部会话记录(runtime trace)═══"))}\n${renderTraceSteps(traces, theme)}`
+					? `\n\n${theme.fg("toolTitle", theme.bold("═══ 内部会话记录(runtime trace)═══"))}\n${renderTraceSteps(traces, theme, displayTraceModel)}`
 					: `\n\n${theme.fg("muted", "(本次没有可展示的内部会话记录)")}`;
 				return new Text(`${contentText}${traceBlock}`, 0, 0);
 			},
@@ -2432,7 +2453,7 @@ export default function (pi: ExtensionAPI) {
 				th.fg("accent", th.bold("子会话内部会话记录 · 运行追踪")) +
 					th.fg("dim", "  (Esc/q 关闭 · ↑↓/PgUp/PgDn/Home/End 滚动 · 500ms 自动刷新)"),
 			];
-			for (const tr of traces) logical.push(...renderTraceSteps([tr], th).split("\n"));
+			for (const tr of traces) logical.push(...renderTraceSteps([tr], th, displayTraceModel).split("\n"));
 			if (traces.length === 0) logical.push(th.fg("muted", "(当前没有子会话运行记录)"));
 			// wrap 到宽度:保证每行 <= width(组件契约)。
 			const wrapped: string[] = [];
