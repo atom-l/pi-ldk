@@ -9,7 +9,7 @@ pi install git:github.com/atom-l/pi-ldk        # 安装；加 @<tag 或提交> �
 pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 settings
 ```
 
-开发和验收基线为 **Pi 1.7.0**。从源码开发时，`npm install` 按 `devDependencies` 安装指定版本；通过 Pi 安装时，五个 `peerDependencies: "*"` 复用宿主提供的包，不另装一套 Pi，也不表示兼容所有版本。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
+开发和验收基线为 **Pi 1.8.0**。从源码开发时，`npm install` 按 `devDependencies` 安装指定版本；通过 Pi 安装时，五个 `peerDependencies: "*"` 复用宿主提供的包，不另装一套 Pi，也不表示兼容所有版本。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
 
 ### 只加载部分扩展
 
@@ -38,7 +38,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 ## MCP 和图片配置
 
-**MCP：不必迁移。** 新服务可直接配在 Pi 的 `mcp.json`。适配器仍读全局（默认 `~/.pi/agent/mcp-adapter.json`）和受信项目的 `.pi/mcp-adapter.json`；原生同名条目优先，`-` 与 `_` 视为同名。默认由 Pi 连接并发现工具；适配器顶层 `startupWait: false` 将注册推迟到首轮。旧 `directTools`、数组 `command`、`environment` 以及 `exposure` / `toolExposure` 中的 `codemode-deferred`（按 `codemode` 处理）仍可用。stdio 建议用 `args` 数组，每个参数一项，不要额外包引号。
+**MCP：不必迁移。** 新服务可直接配在 Pi 的 `mcp.json`。适配器仍读全局（默认 `~/.pi/agent/mcp-adapter.json`）和受信项目的 `.pi/mcp-adapter.json`；原生同名条目优先，`-` 与 `_` 视为同名。默认由 Pi 连接并发现工具；适配器顶层 `startupWait: false` 将注册推迟到首轮。旧 `directTools`、数组 `command`、`environment` 以及 `exposure` / `toolExposure` 中的 `codemode-deferred`（按 `codemode` 处理）仍可用。在 Pi 1.8 上，原生和适配器配置中均可显式设置 `"protocol":"2026-07-28"` 使用无状态 MCP；不设置时由 Pi 自动协商。Linux 和 Windows 的 stdio `command` 都只放可执行文件（路径可含空格），参数逐项放入 `args` 数组，不要把 `npx -y foo` 整串当作命令。
 
 旧增强均为**逐服务、默认关闭**，只配在 `mcp-adapter.json`：`compat.callProxy` 提供 `mcp_call__服务名`，`compat.usageGuide` 附工具说明，`compat.queryGuard` 检查查询参数。例如：
 
@@ -51,7 +51,8 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 **图片：** `/imagine [提示词]` 按可用模型和配置显示选择器；用 `model=provider/id`、`size=尺寸`、`n=张数` 显式指定参数，`out=目录` 指定输出。`/imagine list`（或 `/imagine models`）列出模型和首选后端。模型用 `generate_image`，编辑已有图片用 `referenceImages`；两个入口都返回实际文件路径，不需要 Code Mode。
 
 - Pi registry 中凭证可用的 `image` 模型无需 `imageGeneration: true`；旧网关、`imageGeneration` 和 `PI_IMAGE_GEN_MODEL` 仍可用。不同提供商模型重名时写完整 `provider/model-id`。项目模型配置只在受信项目读取，不自动改写配置。
-- 默认单张优先原生。Pi 1.7.0 的原生 OpenRouter / Radius 图片模型可用 `size=2K` 等分辨率档位（以模型支持为准）；`1024x1024` 等像素尺寸和多张仍用旧 `imageGeneration` 配置，不猜测换算，不把一次多张拆成多次请求。保留已配置的旧传输；旧生成 POST 不跟随重定向，原生失败不换后端重发。
+- 默认单张优先原生。Pi 1.8 的原生 OpenRouter / Radius 图片模型可用 `size=2K` 等分辨率档位（以模型支持为准）。OpenRouter 原生 API 中，`openrouter-chat-images` 对应 `/chat/completions`，`openrouter-images` 对应 `/images`。若曾在 `models.json` 手写 `"api":"openrouter-images"` **表示聊天端点**，升级时请改用 `openrouter-chat-images`；宿主会迁移自己的模型缓存，LDK 不改写用户配置。
+- `1024x1024` 等像素尺寸和多张仍用旧 `imageGeneration` 配置，不猜测换算，不把一次多张拆成多次请求。保留已配置的旧传输；旧生成 POST 不跟随重定向，原生失败不换后端重发。
 - 默认写 `generated-images/`。相对输出目录不能含 `..`；可用绝对路径。Windows 可用完整盘符（如 `/imagine out="D:\My Pictures\成品" 雪山`）或标准 UNC 路径，不用 `D:成品`。同名文件不覆盖；文件名可能经清理，以返回路径为准。
 
 <!-- ldk:flow-guide:start -->

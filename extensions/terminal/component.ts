@@ -22,6 +22,7 @@ import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, isAbsolute, parse, resolve } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import * as Tui from "@earendil-works/pi-tui";
 import {
 	CURSOR_MARKER,
 	type Component,
@@ -29,6 +30,7 @@ import {
 	type TUI,
 	type TuiMouseEvent,
 	Key,
+	isKeyRelease,
 	matchesKey,
 	renderFakeCursor,
 	truncateToWidth,
@@ -41,6 +43,9 @@ export type TerminalAction = "fold" | "destroy";
 
 /** 输出窗口行数(不含分隔线、输入行与帮助栏)。 */
 const OUTPUT_ROWS = 18;
+
+/** Pi 1.8 新增根导出；1.7 实载时保持原有的原始文本输入路径。 */
+const { decodePrintableKey } = Tui as { decodePrintableKey?: (data: string) => string | undefined };
 
 /** 含控制字符 / 转义序列的输入(非纯可打印文本)。 */
 const CONTROL_OR_ESC = /[\x00-\x1f\x7f]/;
@@ -333,6 +338,8 @@ export class TerminalComponent implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
+		// Kitty can report release events; never execute a shortcut or insert text twice.
+		if (data.startsWith("\x1b[") && isKeyRelease(data)) return;
 		const isTab = matchesKey(data, Key.tab);
 		if (!isTab) this.completion = null;
 
@@ -448,6 +455,15 @@ export class TerminalComponent implements Component, Focusable {
 				if (parts[i]) this.insert(parts[i]);
 				if (i < parts.length - 1) this.submit();
 			}
+			this.tui.requestRender();
+			return;
+		}
+
+		// Pi 1.8 native Input decodes both Kitty CSI-u and xterm modifyOtherKeys.
+		// Custom components receive raw events too, so decode before rejecting ESC.
+		const printable = decodePrintableKey?.(data);
+		if (printable !== undefined) {
+			this.insert(printable);
 			this.tui.requestRender();
 			return;
 		}

@@ -50,7 +50,7 @@
  * call with the fix; the parameter's
  * own schema description decides what it wants, so a parameter that asks for the user's question
  * is left alone. A blocked call may be repeated once unchanged, so a deliberate pass goes through.
- *   - `url`, `headers`, `env`, `cwd`, `oauth`, `enabled`, `timeout`, `toolExposure`,
+ *   - `url`, `headers`, `env`, `cwd`, `oauth`, `enabled`, `timeout`, `protocol`, `toolExposure`,
  *     and `exposure` pass through unchanged, so `${NAME}` and `!command` references
  *     in `headers`/`env` are resolved by pi as usual
  *
@@ -980,7 +980,14 @@ export function normalizeEntry(name: string, raw: unknown, source: string): Adap
 			toolExposure?: Record<string, McpExposure>;
 			enabled?: boolean;
 			timeout?: number;
+			protocol?: "auto" | "2026-07-28";
 		} = {};
+		if (raw.protocol !== undefined) {
+			if (raw.protocol !== "auto" && raw.protocol !== "2026-07-28") {
+				return entry({ error: "'protocol' must be 'auto' or '2026-07-28'" });
+			}
+			base.protocol = raw.protocol;
+		}
 		if (exposure !== undefined) base.exposure = exposure;
 		if (raw.description !== undefined) {
 			if (typeof raw.description !== "string") return entry({ error: "'description' must be a string" });

@@ -3,6 +3,9 @@ import { PI_AI_VERSION, type ImageApi, type ImageModel, type ImagesInputContent 
 import { resolveOutputDir } from './paths.ts';
 import { applyPromptTemplate, downloadImage, formatBytes, generateLegacy, loadImageModels, resolveReferenceImage, saveImages, selectModel, type GenerateOptions, type GenerateResult, type ImageModelEntry, type RawImage } from './core.ts';
 
+const [piMajor, piMinor] = PI_AI_VERSION.split('.').map(Number);
+const piAtLeast = (minor: number) => piMajor > 1 || (piMajor === 1 && piMinor >= minor);
+
 export interface Choice extends ImageModelEntry { native?: ImageModel<ImageApi>; legacy: boolean }
 export async function catalog(ctx: ExtensionContext): Promise<Choice[]> {
   const disabled = new Set<string>();
@@ -55,9 +58,10 @@ export async function generate(ctx: ExtensionContext, opts: GenerateOptions, cho
   if (unsupportedRefs) throw new Error('参考图需要支持图片输入的模型，或配置旧 imageGeneration 后端。');
   if (opts.size !== undefined) {
     // 1.6 accepts unknown options without serializing them. Do not probe by generating.
-    const [major, minor] = PI_AI_VERSION.split('.').map(Number);
-    if (!(major > 1 || (major === 1 && minor >= 7)) || !['openrouter-images', 'pi-image'].includes(model.api)) {
-      throw new Error('此原生接口仅支持默认尺寸。指定 size 需要 Pi 1.7+ 的 openrouter-images / pi-image，或旧 imageGeneration 配置。');
+    const supportsSize = (piAtLeast(7) && ['openrouter-images', 'pi-image'].includes(model.api)) ||
+      (piAtLeast(8) && model.api === 'openrouter-chat-images');
+    if (!supportsSize) {
+      throw new Error('此原生接口仅支持默认尺寸。指定 size 需要 Pi 1.7+ 的 openrouter-images / pi-image、Pi 1.8+ 的 openrouter-chat-images，或旧 imageGeneration 配置。');
     }
     // Forward the provider's resolution token verbatim, never reinterpret legacy WxH.
     if (!/^[a-z\d][a-z\d._-]*$/i.test(opts.size) || /\d[x×]\d/i.test(opts.size)) {
@@ -81,7 +85,11 @@ export async function generate(ctx: ExtensionContext, opts: GenerateOptions, cho
   }
   signal.throwIfAborted();
   opts.onProgress?.(`Using ${entry.key} to generate 1 image (Pi registry)...`);
-  const result=await ctx.modelRegistry.generateImages(model,{input},{signal,maxRetries:0,...(opts.size !== undefined ? {size:opts.size} : {})});
+  // Match Pi's native image caller; standalone tool contexts need not have a session.
+  const sessionId = piAtLeast(8) ? ctx.sessionManager?.getSessionId?.() : undefined;
+  const result=await ctx.modelRegistry.generateImages(model,{input},{signal,maxRetries:0,
+    ...(sessionId ? {sessionId} : {}),
+    ...(opts.size !== undefined ? {size:opts.size} : {})});
   signal.throwIfAborted();
   if (result.stopReason!=='stop') throw new Error(result.errorMessage || `Image request ${result.stopReason}`);
   const raw: RawImage[]=result.output.flatMap(b=>b.type==='image'?[{kind:'b64' as const,data:b.data,mimeType:b.mimeType}]:[]);
