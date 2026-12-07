@@ -133,6 +133,7 @@ import type {
 	ToolExposure,
 } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
+import { headlessReceipt } from './mode.ts';
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
@@ -1521,9 +1522,9 @@ export default function mcpAdapterExtension(pi: ExtensionAPI) {
 		];
 		if (problems.length > 0) {
 			const message = problems.join("\n");
-			if (ctx.hasUI) ctx.ui.notify(message, "error");
+			if (ctx.mode === "tui") ctx.ui.notify(message, "error");
 			else console.error(message);
-		} else if (state.registered.size > 0 && event.reason === "startup" && ctx.hasUI) {
+		} else if (state.registered.size > 0 && event.reason === "startup" && ctx.mode === "tui") {
 			ctx.ui.notify(
 				`mcp-adapter: ${state.registered.size} MCP server${state.registered.size === 1 ? "" : "s"} from .pi/mcp-adapter.json`,
 				"info",
@@ -1600,15 +1601,19 @@ export default function mcpAdapterExtension(pi: ExtensionAPI) {
 				.map((action) => ({ value: action, label: action }));
 		},
 		handler: async (args, ctx) => {
-			const action = args.trim() || "list";
+			const action = args.trim() || (ctx.mode === "tui" ? "list" : "");
+			const report = (message: string, level: "info" | "warning") => {
+				if (ctx.mode === "tui") ctx.ui.notify(message, level);
+				else headlessReceipt(pi, ctx, 'mcp-adapter-result', { action, message, level });
+			};
 			if (action !== "list" && action !== "reload") {
-				ctx.ui.notify(`Unknown action "${action}" (usage: /mcp-adapter [list|reload])`, "warning");
+				report(`Usage: /mcp-adapter list|reload`, "warning");
 				return;
 			}
 			if (action === "reload") {
 				state.activated = true;
 				sync(pi, state, ctx);
-				ctx.ui.notify(
+				report(
 					`mcp-adapter: ${state.registered.size} server${state.registered.size === 1 ? "" : "s"} registered`,
 					state.report.entries.some((entry) => entry.error) || state.report.errors.length > 0 ? "warning" : "info",
 				);
@@ -1628,11 +1633,13 @@ export default function mcpAdapterExtension(pi: ExtensionAPI) {
 					tools.set(entry.name, list);
 				}
 			}
-			const lines = describe(state.report, ctx.cwd, overridden, registered, tools, state.proxyDefinitions);
-			if (ctx.hasUI) {
-				await ctx.ui.select("mcp-adapter", lines);
+			if (ctx.mode === 'tui') {
+				await ctx.ui.select('mcp-adapter', describe(state.report, ctx.cwd, overridden, registered, tools, state.proxyDefinitions));
 			} else {
-				console.log(lines.join("\n"));
+				// Receipts may be persisted. Never copy raw config, connection details or parser errors into them.
+				const servers = state.report.entries.map(e => ({ name: e.name, scope: e.scope, valid: !e.error,
+					registered: registered.has(e.name), overridden: overridden.has(normalizeServerName(e.name)), tools: tools.get(e.name) ?? [] }));
+				headlessReceipt(pi, ctx, 'mcp-adapter-result', { action, servers, errors: state.report.errors.length + servers.filter(s => !s.valid).length });
 			}
 		},
 	});

@@ -1,6 +1,7 @@
-import type { ExtensionAPI, ExtensionContext, KeybindingsManager } from "@earendil-works/pi-coding-agent";
+import { tuiOnly } from '../mode.ts';
+import type { ExtensionContext, KeybindingsManager } from "@earendil-works/pi-coding-agent";
 import type { EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { MarkdownEditor } from "./editor.ts";
+import type { MarkdownEditor } from './editor.ts';
 import { isPiCommand } from "./commands.ts";
 
 type NativeEditorFactory = ReturnType<ExtensionContext["ui"]["getEditorComponent"]>;
@@ -11,7 +12,8 @@ type PendingConfirmation = {
 	abort: AbortController;
 };
 
-export default function markdownEditorExtension(pi: ExtensionAPI): void {
+export default tuiOnly(async (pi) => {
+	const { MarkdownEditor: Editor } = await import('./editor.ts');
 	let previousFactory: NativeEditorFactory;
 	let enabled = false;
 	let generation = 0;
@@ -20,7 +22,7 @@ export default function markdownEditorExtension(pi: ExtensionAPI): void {
 	let pendingConfirmation: PendingConfirmation | undefined;
 
 	const markdownFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager): MarkdownEditor => {
-		const editor = new MarkdownEditor(tui, theme, keybindings);
+		const editor = new Editor(tui, theme, keybindings);
 		editor.shouldSubmitCommand = (text) => isPiCommand(text, pi.getCommands());
 		if (enabled) activeEditor = editor;
 		editor.onRequestSubmit = () => {
@@ -97,14 +99,13 @@ export default function markdownEditorExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_start", (_event, ctx) => {
-		activeContext = ctx;
-		// Every new session starts with the native editor, even if /md was on.
-		restoreNativeMode(ctx);
-	});
-
 	pi.on("session_shutdown", (_event, ctx) => {
 		activeContext = ctx;
 		restoreNativeMode(ctx);
 	});
-}
+	return (ctx) => {
+		activeContext = ctx;
+		// Every new session starts with the native editor, even if /md was on.
+		restoreNativeMode(ctx);
+	};
+});

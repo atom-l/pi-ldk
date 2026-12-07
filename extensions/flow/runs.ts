@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import { RPC_DIALOG_TIMEOUT_MS } from '../mode.ts';
 import { checkBag, type Bag, type Compiled } from './contract.ts';
 import { startRun, type GateAnswer, type RunEvent } from './runner.ts';
 import { diagramFrom, type Diagram } from './graph-lines.ts';
@@ -144,7 +145,9 @@ export function runBook(pi: ExtensionAPI) {
 			...(l.gates.size
 				? {
 						gates: [...l.gates].map(([node, g]) => ({ node, question: g.question, inputs: g.inputs })),
-						instruction: `Waiting for the user: /flow answer ${id}. Never restart the flow. After answering, use flow_continue if tool execution is pending.`,
+						instruction: ctx.mode === 'tui' || ctx.mode === 'rpc'
+							? `Waiting for the user: /flow answer ${id}. Never restart the flow. After answering, use flow_continue if tool execution is pending.`
+							: 'A user decision is required, but this invocation cannot approve it. Report the pending gate and stop; do not retry or start a second run.',
 					}
 				: {}),
 		});
@@ -375,14 +378,18 @@ export function runBook(pi: ExtensionAPI) {
 	}
 	// Only reached from a user-issued Pi command and a UI response; not a model tool.
 	async function answer(ctx: ExtensionContext, id: string) {
-		if (!ctx.hasUI) throw new Error('Answering a gate requires a user dialog.');
+		if (!ctx.hasUI || (ctx.mode !== 'rpc' && ctx.mode !== 'tui')) throw new Error('Answering a gate requires a user dialog.');
 		const l = live.get(id);
 		if (!l?.gates.size) throw new Error(`No pending gate for ${id}`);
-		const keys = [...l.gates.keys()];
-		const key = keys.length === 1 ? keys[0] : await ctx.ui.select('选择人工关口', keys);
-		if (!key) return;
-		const gate = l.gates.get(key);
-		if (!gate) return;
+		const pending = new Map(l.gates);
+		const keys = [...pending.keys()];
+		const selectionOptions = ctx.mode === 'rpc' && keys.length > 1
+			? { timeout: RPC_DIALOG_TIMEOUT_MS, signal: AbortSignal.any([...pending.values()].map((g) => g.signal)) }
+			: undefined;
+		const key = keys.length === 1 ? keys[0] : await ctx.ui.select('选择人工关口', keys, selectionOptions);
+		if (!key || selectionOptions?.signal.aborted) return;
+		const gate = pending.get(key);
+		if (!gate || gate.signal.aborted || live.get(id) !== l || l.gates.get(key) !== gate) return;
 		let choice: boolean | 'handoff' | undefined;
 		if (ctx.mode === 'tui' && typeof ctx.ui.custom === 'function') {
 			choice = await human.gate(
@@ -393,11 +400,12 @@ export function runBook(pi: ExtensionAPI) {
 		} else {
 			const pick = await ctx.ui.select(
 				`${l.summary.name} · ${key}\n${gate.question}${gate.inputs ? `\n${JSON.stringify(gate.inputs).slice(0, 2048)}` : ''}`,
-				['批准', '拒绝'],
+				['暂不决定', '拒绝', '批准'],
+				{ signal: gate.signal, ...(ctx.mode === 'rpc' ? { timeout: RPC_DIALOG_TIMEOUT_MS } : {}) },
 			);
 			choice = pick === '批准' ? true : pick === '拒绝' ? false : undefined;
 		}
-		if (choice === undefined) return;
+		if (choice === undefined || gate.signal.aborted) return;
 		if (live.get(id) !== l || l.gates.get(key) !== gate) throw new Error('This gate is no longer pending.');
 		gate.answer(choice !== false, choice === 'handoff');
 		ctx.ui.notify(`已记录。如后续步骤使用 Pi 工具，请让模型调用 flow_continue（id: ${id}），不要重新启动。`, 'info');

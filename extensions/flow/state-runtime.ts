@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { compileState, type StatePlan } from './state-contract.ts';
 import { reviewText } from './state-review.ts';
+import { RPC_DIALOG_TIMEOUT_MS } from '../mode.ts';
 
 type Phase = 'active' | 'completed' | 'cancelled';
 type Exit = StatePlan['actions'][string]['exits'][number];
@@ -218,7 +219,9 @@ export function stateBook(pi: ExtensionAPI) {
 			try {
 				for (;;) {
 					const choices = ['取消', APPROVE, ...(ctx.mode === 'tui' ? [REVIEW] : [])];
-					const choice = await ctx.ui.select(title, choices, { signal: stop, blockedKind: 'permission' });
+					const choice = await ctx.ui.select(title, choices, {
+						signal: stop, blockedKind: 'permission', timeout: ctx.mode === 'rpc' ? RPC_DIALOG_TIMEOUT_MS : undefined,
+					});
 					recheck();
 					if (ctx.mode === 'tui' && choice === REVIEW) { await reviewText(ctx, title, stop); recheck(); continue; }
 					if (choice !== APPROVE) return { ...status(r), advanced: false as const };

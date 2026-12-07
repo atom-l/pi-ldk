@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import { headlessReceipt, RPC_DIALOG_TIMEOUT_MS } from '../mode.ts';
 import { compile, validateAction, type Action, type Flow } from './contract.ts';
 import { archiveFlow, flowRevision, globalsFor, listDefs, readDef, readSnapshot, rootFor, saveSnapshot } from './store.ts';
 import { compileState, isStateDefinition, validateStateAction } from './state-contract.ts';
@@ -34,15 +35,22 @@ async function chooseName(
 	const picked = await ctx.ui.select(clean(title), labels, signal ? { signal } : undefined);
 	return picked === undefined ? undefined : names[labels.indexOf(picked)];
 }
-export function extractFlowGuide(markdown: string): string {
-	const marks = [...markdown.matchAll(/^<!-- ldk:flow-guide:(start|end) -->\r?$/gm)];
+function readmeSection(markdown: string, section: 'flow-guide' | 'flow-tui'): string {
+	const marks = [...markdown.matchAll(new RegExp(`^<!-- ldk:${section}:(start|end) -->\\r?$`, 'gm'))];
 	const [start, end] = marks;
 	if (marks.length !== 2 || start[1] !== 'start' || end[1] !== 'end') {
-		throw new Error('Invalid Flow guide markers in the LDK package README.md.');
+		throw new Error(`Invalid ${section} markers in the LDK package README.md.`);
 	}
 	const guide = markdown.slice(start.index + start[0].length, end.index).trim();
-	if (!guide) throw new Error('Empty Flow guide in the LDK package README.md.');
+	if (!guide || /^<!-- ldk:flow-(?:guide|tui):(?:start|end) -->\r?$/m.test(guide)) {
+		throw new Error(`Empty or overlapping ${section} section in the LDK package README.md.`);
+	}
 	return guide;
+}
+
+export function extractFlowGuide(markdown: string, mode: ExtensionContext['mode'] = 'print'): string {
+	const common = readmeSection(markdown, 'flow-guide');
+	return mode === 'tui' ? `${common}\n\n${readmeSection(markdown, 'flow-tui')}` : common;
 }
 
 function starter(kind: Kind, name: string, legacy: boolean): unknown {
@@ -78,7 +86,7 @@ function put(root: string, kind: Kind, name: string, value: unknown, expectedRev
 	return { root, kind, name, saved: true, ...(state ? { mode: 'state' } : {}) };
 }
 
-/** Explicit raw mode, also used by RPC clients that only provide Pi's basic editor. */
+/** Explicit raw edit in the TUI. Automation supplies data to flow_define instead. */
 async function jsonEditor(
 	ctx: ExtensionCommandContext,
 	root: string,
@@ -126,6 +134,10 @@ export default function flowExtension(pi: ExtensionAPI) {
 	});
 	pi.on('session_tree', invalidateScope);
 	pi.on('session_shutdown', invalidateScope);
+	function show(ctx: ExtensionContext, value: unknown) {
+		if (ctx.mode === 'tui') ctx.ui.notify(format(value), 'info');
+		else headlessReceipt(pi, ctx, 'flow-command-result', { result: value });
+	}
 	const renderRun = presentRun(runs);
 	pi.registerTool({
 		name: 'flow_guide',
@@ -133,7 +145,8 @@ export default function flowExtension(pi: ExtensionAPI) {
 		description:
 			'Read before authoring a Flow or Action. Includes the main-session state machine contract and example, and a separate compatibility guide for legacy port graphs.',
 		parameters: Type.Object({}),
-		execute: async () => text(extractFlowGuide(readFileSync(new URL('../../README.md', import.meta.url), 'utf8'))),
+		execute: async (_id, _p, _s, _u, ctx) =>
+			text(extractFlowGuide(readFileSync(new URL('../../README.md', import.meta.url), 'utf8'), ctx.mode)),
 	});
 	pi.registerTool({
 		name: 'flow_inspect',
@@ -195,7 +208,9 @@ export default function flowExtension(pi: ExtensionAPI) {
 			`配置根：${clean(root)}`,
 			'仅移出活动定义；文件保留，已有运行、历史记录和全局 Action 不变。',
 		].join('\n');
-		const choice = await ctx.ui.select(title, ['取消', confirm], { signal, blockedKind: 'permission' });
+		const choice = await ctx.ui.select(title, ['取消', confirm], {
+			signal, blockedKind: 'permission', timeout: ctx.mode === 'rpc' ? RPC_DIALOG_TIMEOUT_MS : undefined,
+		});
 		signal.throwIfAborted();
 		const result = { root, kind: 'flow' as const, name };
 		if (choice !== confirm) return { ...result, deleted: false as const };
@@ -325,6 +340,7 @@ export default function flowExtension(pi: ExtensionAPI) {
 		const signal = scope.signal;
 		let name = specified;
 		if (!name) {
+			if (ctx.mode !== 'tui') throw new Error('Usage: /flow delete <name>');
 			const names = listDefs(root, 'flow');
 			if (!names.length) {
 				ctx.ui.notify('尚无可删除的 Flow 定义', 'info');
@@ -334,7 +350,8 @@ export default function flowExtension(pi: ExtensionAPI) {
 			if (!name) return;
 		}
 		const r = await confirmArchive(ctx, root, name, signal);
-		ctx.ui.notify(r.deleted ? `已移到回收目录：${clean(r.archivePath)}` : '已取消，Flow 定义未更改。', 'info');
+		if (ctx.mode === 'tui') ctx.ui.notify(r.deleted ? `已移到回收目录：${clean(r.archivePath)}` : '已取消，Flow 定义未更改。', 'info');
+		else show(ctx, r);
 	}
 	async function browse(ctx: ExtensionCommandContext, root: string, kind: Kind, name: string) {
 		const v = readDef(root, kind, name);
@@ -371,7 +388,7 @@ export default function flowExtension(pi: ExtensionAPI) {
 			put(root, kind, name, v, snapshot?.revision ?? null);
 		};
 		let draft = structuredClone(snapshot?.definition ?? starter(kind, name, legacy));
-		if (raw || ctx.mode !== 'tui') return jsonEditor(ctx, root, kind, name, draft, save);
+		if (raw) return jsonEditor(ctx, root, kind, name, draft, save);
 		if (isStateDefinition(draft)) return stateWorkbench(ctx, kind, name, draft, (v) => {
 			if (!isStateDefinition(v)) throw new Error('状态定义必须保留 mode:"state"；旧图请使用 new-graph。');
 			save(v);
@@ -405,7 +422,7 @@ export default function flowExtension(pi: ExtensionAPI) {
 			description:
 				kind === 'flow'
 					? '管理主会话状态机和旧版流程图；/flow start 名称 进入起点，/flow status 查看进度。'
-					: '查看、新建或编辑全局 Action；Flow 专有 Action 在 /flow 内编辑。',
+					: '查看全局 Action：/action list 或 /action view 名称。',
 			handler: async (args, ctx) => {
 				try {
 					const root = storage(ctx),
@@ -427,7 +444,7 @@ export default function flowExtension(pi: ExtensionAPI) {
 						return;
 					}
 					if (kind === 'flow' && op === 'cancel') {
-						ctx.ui.notify(format(cancelRun(ctx, arg)), 'info');
+						show(ctx, cancelRun(ctx, arg));
 						return;
 					}
 					if (kind === 'flow' && op === 'status') {
@@ -476,7 +493,7 @@ export default function flowExtension(pi: ExtensionAPI) {
 						await browse(ctx, root, kind, arg);
 						return;
 					}
-					if (!ctx.hasUI) throw new Error(`编辑需要交互界面。模型可用 flow_define；/${kind} list 可列出定义。`);
+					if (ctx.mode !== 'tui') throw new Error(`Use /${kind} list or /${kind} view <name>. To save a definition use flow_define.`);
 					if (op === 'json' && arg) {
 						await editDefinition(ctx, root, kind, arg, !names.includes(arg), revision, true);
 						return;
@@ -506,11 +523,9 @@ export default function flowExtension(pi: ExtensionAPI) {
 					const name = create ? (await ctx.ui.input(`新 ${kind} 名称`))?.trim() : names[choices.indexOf(pick) - 1];
 					if (name) await editDefinition(ctx, root, kind, name, create, revision);
 				} catch (e) {
-					ctx.ui.notify(clean(err(e)), 'error');
+					if (ctx.mode === 'tui') ctx.ui.notify(clean(err(e)), 'error');
+					else headlessReceipt(pi, ctx, 'flow-command-result', { error: clean(err(e)) });
 				}
 			},
 		});
-}
-function show(ctx: ExtensionContext, value: unknown) {
-	ctx.ui.notify(format(value), 'info');
 }

@@ -1,13 +1,14 @@
 import path from 'node:path';
+import { ImageFailure } from './errors.ts';
 
 // An output directory must not depend on a per-drive process cwd (D:folder).
 // Resolve a rooted path (\folder) on the drive/share of Pi's working directory.
 export function resolveOutputDir(cwd: string, dir: string, paths = path): string {
   if (paths.sep === '\\') {
-    if (/^[a-z]:(?![\\/])/i.test(dir)) throw new Error('Invalid outputDir: use a full drive path (D:\\folder) or a relative directory without a drive letter');
-    if (/^[\\/]{2}[?.][\\/]/.test(dir)) throw new Error('Invalid outputDir: use a standard drive or UNC path, not a device path');
+    if (/^[a-z]:(?![\\/])/i.test(dir)) throw new ImageFailure({ code: 'invalid_options' }, 'Invalid outputDir: use a full drive path (D:\\folder) or a relative directory without a drive letter');
+    if (/^[\\/]{2}[?.][\\/]/.test(dir)) throw new ImageFailure({ code: 'invalid_options' }, 'Invalid outputDir: use a standard drive or UNC path, not a device path');
   }
-  if (!paths.isAbsolute(dir) && dir.split(/[\\/]/).includes('..')) throw new Error('Invalid outputDir: relative paths must not contain ".."');
+  if (!paths.isAbsolute(dir) && dir.split(/[\\/]/).includes('..')) throw new ImageFailure({ code: 'invalid_options' }, 'Invalid outputDir: relative paths must not contain ".."');
   return paths.resolve(cwd,dir);
 }
 

@@ -46,6 +46,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels, type Api, type AssistantMessage, type Message, type Model, type ModelThinkingLevel, type Tool, type ToolResultMessage, type Usage } from "@earendil-works/pi-ai";
 import { matchesKey, Text, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { headlessReceipt, onMode } from "../mode.ts";
 import { InsightStore, INSIGHT_KINDS, tokenize, type InsightKind, type InsightRecord } from "./insights.ts";
 
 // ---------------------------------------------------------------------------
@@ -890,7 +891,8 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	/** 把当前模式写入底栏状态位(非交互模式无底栏,静默忽略)。 */
-	function updateModeStatus(ctx: { ui?: { setStatus?: (key: string, text: string | undefined) => void } }): void {
+	function updateModeStatus(ctx: ExtensionContext): void {
+		if (ctx.mode !== "tui") return;
 		try {
 			ctx.ui?.setStatus?.("agent-mode", `agent-mode:${workMode}`);
 		} catch {
@@ -901,6 +903,10 @@ export default function (pi: ExtensionAPI) {
 	async function modeHandler(raw: string, ctx: ExtensionCommandContext): Promise<void> {
 		let wanted = normalizeMode(raw);
 		if (!wanted) {
+			if (ctx.mode !== "tui") {
+				headlessReceipt(pi, ctx, 'agent-mode-result', { ok: false, usage: '/agent-mode off|agent|auto', mode: workMode });
+				return;
+			}
 			if (raw.trim()) ctx.ui.notify(`无法识别模式 "${raw.trim()}",请从选项中选择`, "warning");
 			// 弹出选项让用户切换,而非要求手动输入参数。
 			const options = MODE_ORDER.map((m) => `${m === workMode ? "▸ " : "  "}${MODE_LABELS[m]}`);
@@ -919,11 +925,11 @@ export default function (pi: ExtensionAPI) {
 			/* 旧版宿主可能无此 API,忽略:tool_call 拦截仍然生效 */
 		}
 		updateModeStatus(ctx);
-		ctx.ui.notify(`工作模式已切换为 ${wanted}:${MODE_DESC[wanted]}`, "info");
+		if (ctx.mode === "tui") ctx.ui.notify(`工作模式已切换为 ${wanted}:${MODE_DESC[wanted]}`, "info");
 	}
 
 	pi.registerCommand("agent-mode", {
-		description: "切换 agent 工作模式(off/agent/auto):弹出选项选择;也可 /agent-mode <模式> 直接指定",
+		description: "切换 agent 工作模式: /agent-mode off|agent|auto",
 		handler: modeHandler,
 	});
 	pi.registerCommand("amode", {
@@ -2478,11 +2484,14 @@ export default function (pi: ExtensionAPI) {
 		await ctx.ui.custom<void>((tui, theme, _kb, done) => new TraceOverlay(tui, theme, () => done()), { overlay: true });
 	};
 
-	pi.registerCommand("agent-trace", {
-		description: "查看子会话运行时的内部会话记录(实时追踪阻塞 / 后台子会话)",
-		handler: traceHandler,
+	onMode(pi, ({ mode }) => {
+		if (mode !== "tui") return;
+		pi.registerCommand("agent-trace", {
+			description: "查看子会话运行时的内部会话记录(实时追踪阻塞 / 后台子会话)",
+			handler: traceHandler,
+		});
+		pi.registerCommand("atrace", { description: "同 /agent-trace", handler: traceHandler });
 	});
-	pi.registerCommand("atrace", { description: "同 /agent-trace", handler: traceHandler });
 
 	// -- 内部:提示词 / 摘要 / 解析 ------------------------------------------
 

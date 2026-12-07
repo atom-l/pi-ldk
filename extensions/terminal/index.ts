@@ -23,10 +23,10 @@
  * 不留僵尸 / 孤儿进程。
  */
 
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { resolveSessionWorkdir } from "../workdir.ts";
-import { ShellSession } from "./shell.ts";
-import { TerminalComponent, type TerminalAction } from "./component.ts";
+import { tuiOnly } from '../mode.ts';
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ShellSession } from './shell.ts';
+import type { TerminalAction } from './component.ts';
 
 /** 保留的子命令名,不能作为会话名。 */
 const RESERVED = new Set(["open", "new", "list", "destroy", "kill", "help", ""]);
@@ -42,7 +42,10 @@ function parseArgs(raw: string): { cmd: string; name?: string } {
 	return { cmd: "open", name: parts[0] };
 }
 
-export default function (pi: ExtensionAPI) {
+export default tuiOnly(async (pi) => {
+	const [{ ShellSession: Shell }, { TerminalComponent }, { resolveSessionWorkdir }] = await Promise.all([
+		import('./shell.ts'), import('./component.ts'), import('../workdir.ts'),
+	]);
 	// 折叠时保留 shell，但不能在同一宿主的多个 pi 扩展实例之间复用。
 	const sessions = new Map<string, ShellSession>();
 	// 会话关闭时兜底清理,保证不漏进程。
@@ -129,14 +132,9 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function openTerminal(ctx: ExtensionCommandContext, name: string): Promise<void> {
-		if (ctx.mode !== "tui") {
-			ctx.ui.notify("终端仅在交互(tui)模式可用", "warning");
-			return;
-		}
-
 		let session = sessions.get(name);
 		if (!session) {
-			const created = new ShellSession({ name, cwd: resolveSessionWorkdir(ctx) });
+			const created = new Shell({ name, cwd: resolveSessionWorkdir(ctx) });
 			session = created;
 			sessions.set(name, created);
 			// 注册表的生命周期独立于面板：折叠期间退出也要释放，不留失效的同名终端。
@@ -183,4 +181,4 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(`终端 "${active.name}" 已折叠,进程继续运行。再次 /term ${active.name === "main" ? "" : active.name}返回。`, "info");
 		}
 	}
-}
+});

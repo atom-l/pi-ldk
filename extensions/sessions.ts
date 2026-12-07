@@ -27,6 +27,7 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { headlessReceipt, onMode } from "./mode.ts";
 import { lstatSync, rmSync, statSync, type BigIntStats } from "node:fs";
 
 type Ctx = ExtensionCommandContext;
@@ -198,16 +199,22 @@ export default function sessionsExtension(pi: ExtensionAPI): void {
 				: "New session started";
 			const res = await ctx.newSession({
 				withSession: async (newCtx) => {
-					newCtx.ui.notify(message, "info");
+					if (newCtx.mode === "tui") newCtx.ui.notify(message, "info");
 				},
 			});
 			if (res.cancelled) {
-				ctx.ui.notify("Cancelled", "info");
-				return;
+				if (ctx.mode === "tui") ctx.ui.notify("Cancelled", "info");
+				else headlessReceipt(pi, ctx, 'session-new-result', { cancelled: true });
 			}
 		},
 	});
 
+	onMode(pi, ({ mode }) => {
+		if (mode === "tui") registerPickerCommands(pi);
+	});
+}
+
+function registerPickerCommands(pi: ExtensionAPI): void {
 	// /session-list | /sl | /sessions
 	register(pi, ["session-list", "sl", "sessions"], {
 		description: "List this project's sessions and switch to one",
@@ -262,7 +269,7 @@ export default function sessionsExtension(pi: ExtensionAPI): void {
 				? "\n\nThis is the CURRENT session — a new empty session must start before this file is deleted."
 				: "";
 			const ok = await ctx.ui.confirm("Delete session?", `${target.path}${warning}`);
-			if (!ok) {
+			if (ok !== true) {
 				ctx.ui.notify("Cancelled", "info");
 				return;
 			}
@@ -293,7 +300,7 @@ export default function sessionsExtension(pi: ExtensionAPI): void {
 				"Delete all other sessions?",
 				`${targets.length} session(s) will be permanently deleted.\nThe current session is kept.`,
 			);
-			if (!ok) {
+			if (ok !== true) {
 				ctx.ui.notify("Cancelled", "info");
 				return;
 			}
@@ -347,7 +354,7 @@ export default function sessionsExtension(pi: ExtensionAPI): void {
 					"The source conversation will be appended to the current session as context.\n" +
 					"The source session file is not modified or deleted.",
 			);
-			if (!ok) {
+			if (ok !== true) {
 				ctx.ui.notify("Cancelled", "info");
 				return;
 			}

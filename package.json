@@ -1,12 +1,15 @@
 {
   "name": "ldk",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "description": "LDK — a PI package bundling custom extensions (session commands, model attribution, MCP adapter, image generation, embedded terminal, session working directory, styled footer, session agents, named flows and actions, interactive reply forms).",
   "keywords": [
     "pi-package"
   ],
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "test:headless": "node --test tests/headless/*.test.mjs"
+  },
   "files": [
     "extensions",
     "README.md"

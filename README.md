@@ -9,7 +9,7 @@ pi install git:github.com/atom-l/pi-ldk        # 安装；加 @<tag 或提交> �
 pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 settings
 ```
 
-开发和验收基线为 **Pi 1.8.0**。从源码开发时，`npm install` 按 `devDependencies` 安装指定版本；通过 Pi 安装时，五个 `peerDependencies: "*"` 复用宿主提供的包，不另装一套 Pi，也不表示兼容所有版本。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
+已在 **Pi 1.8.0** 上验证。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
 
 ### 只加载部分扩展
 
@@ -20,6 +20,19 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 ```
 
 `[]` 不加载该类资源；`!pattern` 排除匹配项，`+path` / `-path` 精确包含 / 排除。调试本地扩展示例：`pi -e ./pi-ldk/extensions/session-agents`（从仓库父目录运行）。
+
+## 无头运行（Pi 1.8.0）
+
+直接使用 `pi -p`、`pi --mode json` 或 `pi --mode rpc`，无需额外配置。
+
+| 无头时不提供 | 仍然可用 |
+|---|---|
+| `/term`、`/terminal`、`/md`、美化底栏、`ask_form` | 模型归属、循环保护、工作目录恢复和 `/wd <路径>` |
+| 会话选择、删除、合并菜单，Flow 工作台/看板，`flow_ask_form`、`/agent-trace` 和 `/atrace` | 新建会话、Flow 定义/运行/状态工具、子会话与经验工具 |
+| 图片和 MCP 的交互式选择器 | `generate_image`、已配置的 MCP 工具、显式参数操作 |
+
+- **单次任务**：`pi -p '总结当前项目'` 的 stdout 是最终助手文本；普通澄清直接用文字，不尝试向 stdin 读取表单。脚本需要工具结果或命令回执时用 JSON 模式，例如 `pi --mode json '/mcp-adapter list'`；在 `entry_appended` 中读取 `entry.customType === "mcp-adapter-result"` 的 `entry.data.servers`，不要解析 stderr。纯斜杠命令在 `-p` 下可能没有助手文本。
+- **长驻客户端**：`pi --mode rpc --no-session` 启动后，发送 `{"type":"get_commands","id":"list"}` 可查当前命令。一般查询不需要弹窗。受保护的 Flow 操作仍须按本次 `extension_ui_request.id` 明确批准；取消或 30 秒未答均不批准，迟到的批准不能用于下一次请求。
 
 ## 包含内容
 
@@ -54,16 +67,17 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 - 默认单张优先原生。Pi 1.8 的原生 OpenRouter / Radius 图片模型可用 `size=2K` 等分辨率档位（以模型支持为准）。OpenRouter 原生 API 中，`openrouter-chat-images` 对应 `/chat/completions`，`openrouter-images` 对应 `/images`。若曾在 `models.json` 手写 `"api":"openrouter-images"` **表示聊天端点**，升级时请改用 `openrouter-chat-images`；宿主会迁移自己的模型缓存，LDK 不改写用户配置。
 - `1024x1024` 等像素尺寸和多张仍用旧 `imageGeneration` 配置，不猜测换算，不把一次多张拆成多次请求。保留已配置的旧传输；旧生成 POST 不跟随重定向，原生失败不换后端重发。
 - 默认写 `generated-images/`。相对输出目录不能含 `..`；可用绝对路径。Windows 可用完整盘符（如 `/imagine out="D:\My Pictures\成品" 雪山`）或标准 UNC 路径，不用 `D:成品`。同名文件不覆盖；文件名可能经清理，以返回路径为准。
+- JSON / RPC 客户端读取 `/imagine` 的 `image-gen-result` 回执：`code: "generated"` 表示成功，`"partial_success"` 同时返回已保存的 `files` 和失败项 `issues`。失败可按 `code` 和已知的数字 `status` 判断；回执不保存上游错误正文或图片下载 URL。
 
 <!-- ldk:flow-guide:start -->
 
 ## Flow 固定流程
 
-**新 Flow 是当前主会话的状态机。** 它保存进度并提醒主模型当前该做什么，不另开会话、不运行 Action 模型，也不自动沿图执行。试用：`/flow new 兼容性检查` → 保存 → `/flow start 兼容性检查`，然后在当前聊天中开始工作。旧版端口图继续使用原执行器，不会自动转换。`flow_guide` 按需返回本节。
+**新 Flow 是当前主会话的状态机。** 它保存进度并提醒主模型当前该做什么，不另开会话、不运行 Action 模型，也不自动沿图执行。用 `flow_define` 保存定义，再用 `flow_run` 进入起点。旧版端口图继续使用原执行器，不会自动转换。`flow_guide` 按需返回本节；仅在 TUI 中附带终端操作说明。
 
 ### 编写主会话状态机
 
-`mode:"state"` 明确使用新语义。`context` 是作者提供、各步共用的背景（可省略）；`start` 指定起点。`actions` 每项是一个状态：`instruction` 告诉主模型在本步做什么，`exits` 写出各个直接后继和离开条件。也可以用 `use:"全局 Action 精确名"` 代替 `instruction`，引用通过 `/action new` 或 `flow_define` 保存的 `{"mode":"state","instruction":"……"}`；出口仍归当前 Flow。两种格式不能以同名保存互相覆盖。状态 ID 必须唯一；每个状态都须从起点可达，并至少保留一条最终通往完成出口的路径。
+`mode:"state"` 明确使用新语义。`context` 是作者提供、各步共用的背景（可省略）；`start` 指定起点。`actions` 每项是一个状态：`instruction` 告诉主模型在本步做什么，`exits` 写出各个直接后继和离开条件。也可以用 `use:"全局 Action 精确名"` 代替 `instruction`，引用通过 `flow_define` 保存的 `{"mode":"state","instruction":"……"}`；出口仍归当前 Flow。两种格式不能以同名保存互相覆盖。状态 ID 必须唯一；每个状态都须从起点可达，并至少保留一条最终通往完成出口的路径。
 
 ```json
 {
@@ -80,20 +94,20 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 - **启动与工作。** `flow_run {"name":"方案评审"}`（不要传 `input`）或 `/flow start 方案评审` 只进入起点。启动时冻结定义和引用的指令。本分支一次只有一个活动状态机；主模型在当前聊天中工作，可停留多轮，不需反复启动、假装流转或把聊天复制进定义。新一轮会提示活动状态；同轮以最近的工具回执为准。工具权限不变。背景、指令和获批方案会进入会话记录，不要写入凭证。
 - **推进一条边。** `flow_step` 传 `id`、`revision`、`from`（上一次回执的 `current`）、`to` 和 `reason`。程序校验实例、版本、当前状态和直接后继；普通 `when` 的真假由主模型根据证据判断。无边、过期或重复的申请不能推进。可以显式回退或自环；`to:null` 是需要申请的完成出口，不是进入节点后自动结束。单状态不支持同时激活多条边。
-- **需要用户确认的出口。** 对 `confirm:true` 须再传 `proposal`（本次具体方案全文）。只有在 Pi 的 TUI / RPC 对话框中明确批准，本次转换才生效；取消、Esc、无交互界面和普通聊天均不是批准。方案修改后须提交新提议。审批约束的是**流程进度**，不是文件或工具权限；不要在受保护步骤获批前先做工作。
-- **查看与结束。** `flow_status` 或 `/flow status [id]` 查看本分支；`flow_cancel` 或 `/flow cancel id` 放弃进度，不撤销已做的工作。重新打开同一已保存会话会恢复进度；`/tree` 按所在分支回放，新建或 fork 到另一会话不会接管原实例。无持久会话（如 `--no-session`）不能跨进程恢复。关掉待确认的窗口不会留下可重用的批准。
+- **需要用户确认的出口。** 对 `confirm:true` 须再传 `proposal`（本次具体方案全文）。print / JSON 不能批准；TUI 和 RPC 必须对本次提议明确批准才会推进。取消、超时、过期答复和普通聊天均不是批准。无头会话遇到普通澄清时直接用文字提问，不代答。方案修改后须提交新提议。审批约束的是**流程进度**，不是文件或工具权限；不要在受保护步骤获批前先做工作。
+- **查看与结束。** `flow_status` 或 `/flow status [id]` 查看本分支；`flow_cancel` 或 `/flow cancel id` 放弃进度，不撤销已做的工作。重新打开同一已保存会话会按所在分支恢复进度；新建或 fork 到另一会话不会接管原实例。无持久会话（如 `--no-session`）不能跨进程恢复。关掉待确认的窗口不会留下可重用的批准。
 
 ### 定义与编辑
 
-- `/flow` 管理命名流程，`/action` 管理全局 Action。均支持 `list`、`view 名称`（只读）、`new 名称`、`edit 名称`、`json 名称`（原始 JSON）。模型用 `flow_inspect` 时，省略 `name` 或传 `"name":""` 列出名称，传清单中的完整名称读取定义。`flow_define` 校验保存，不执行。
-- **移除 Flow**：`/flow delete 名称`（省略名称则从列表选择），或由模型调用 `flow_delete {"name":"完整名称"}`。两者都先显示名称与当前配置根，默认取消；只有用户选「移到回收目录」才生效。不会物理删除定义。归档后它不再出现在清单，也不能按名查看或新启动；已有运行按原快照继续，历史和全局 Action 保留。没有批量或免确认模式。
+- 模型用 `flow_inspect` 列出或读取定义：省略 `name` 或传 `"name":""` 列出名称，传清单中的完整名称读取定义。`flow_define` 校验并保存完整定义，不执行；Flow 的 `name` 必须与保存名一致。命令 `/flow` 和 `/action` 均支持 `list` 和 `view 名称`。
+- **移除 Flow**：`/flow delete 名称`，或由模型调用 `flow_delete {"name":"完整名称"}`。两者都需要对完整名称和当前配置根明确批准，print / JSON 不执行归档。不会物理删除定义。归档后它不再出现在清单，也不能按名查看或新启动；已有运行按原快照继续，历史和全局 Action 保留。没有批量或免确认模式。
 - **手动恢复**：成功时会给出归档文件的完整路径，位于同一配置根的 `ldk-flow/trash/flows/` 下。在没有同名活动定义时，将该 JSON 按**原文件名**放回 `ldk-flow/flows/` 即可；如果该名称已重新使用，不要覆盖。归档不会阻止后来显式创建同名的新定义。保存和归档会检查同名写入冲突；若异常退出后一直提示 `Flow is busy`，先停止使用该配置根的所有写入进程，再移除报错指向的空锁目录，不要清理定义或回收文件。
-- `/flow new`、`/action new` 默认编辑状态机和状态 Action；`new-graph` 明确新建旧版端口图或其 Action。编辑已有名称按原格式打开。以下有关端口、模板、并行和关口的说明**只适用于旧版图**。
-- 旧图工作台用 `↑` / `↓` 或全屏单击选节点，`Enter` 看详情，`m` 打开菜单；`a` 添加、`e` 改属性、`l` 连线、`x` 断线、`c` 管理本流程的 Action。宽窗图文并排；窄窗折行或线路交叉时，`↳` 标目标、`↰` 标来源。`s` 或 `Ctrl+S` 保存；校验失败保留草稿，不静默覆盖外部修改。
-- 节点 `use` 可引用 `builtin:`、`global:`、`local:`（本 Flow 的 `actions`），或内联匿名 Action。自定义 Action 用 `extends` 继承；全局不能引用局部。重写 `inputs` 或 `outputs` 时替换整张端口表。多个节点复用同一定义，各自执行，不共享状态。
-- 首次访问定义时，宿主工作目录若已有 `.pi/` 就用它，否则用 `getAgentDir()`（支持 Pi 1.7 的 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，默认 `~/.pi/agent`）。本会话固定该根，`/reload` 重选。`ldk-flow/flows/`、`ldk-flow/actions/` 存 JSON，文件名是名称的 UTF-8 十六进制编码。定义不跨根合并，不随 `/wd` 或终端 `cd` 移动。
+- **旧版图**的节点 `use` 可引用 `builtin:`、`global:`、`local:`（本 Flow 的 `actions`），或内联匿名 Action。自定义 Action 用 `extends` 继承；全局不能引用局部。重写 `inputs` 或 `outputs` 时替换整张端口表。多个节点复用同一定义，各自执行，不共享状态。
+- 首次访问定义时，宿主工作目录若已有 `.pi/` 就用它，否则用 `getAgentDir()`（支持 Pi 1.7 的 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，默认 `~/.pi/agent`）。本会话固定该根，重新加载时重选。`ldk-flow/flows/`、`ldk-flow/actions/` 存 JSON，文件名是名称的 UTF-8 十六进制编码。定义不跨根合并，不随 `/wd` 或终端 `cd` 移动。
 
 ### 消息和连线
+
+以下端口、模板、并行和关口规则只适用于旧版图。
 
 `from` 和 `to` 均为 `[节点ID,端口名]`。例如端口声明 `{"report":{"type":"object","fields":{"passed":{"type":"boolean"}}}}` 对应消息包 `{"report":{"type":"object","value":{"passed":false}}}`。`fields` 声明的字段必填，字段值是普通 JSON，允许额外字段。
 
@@ -105,7 +119,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 - **端口传必需数据，背景只供参考。** Action 可用 `flow_context_list` 找本次运行中已观察到的节点，`flow_context_read {"nodeId":"基线"}` 查它的输入输出预览、里程碑和工具调用状态，`flow_context_share {"note":"……"}` 留一条发现。只见当前运行，进行中不等于已完成；查阅时的来源节点和内容版本可在运行事件中核对。背景有容量限制，不自动共享私有思考、工具参数或返回全文；需要精确值或等待先后顺序，仍要连端口。不要把凭证写入端口或记要。
 - **工具跟随宿主，不再逐 Action 授权。** 普通 Pi/LDK、子会话和 MCP 工具走当前调用的 `executeTool`，保留参数校验、权限钩子和取消信号。工具太多时先用 `flow_tools` 查找，下一轮再用选中工具。`tools` 现在表示必需的工具名称，而非白名单：**升级前倚赖 `tools:["read"]` 或 `tools:[]` 来限制写入的模板，请先复核；需要硬性禁止写入时应限制宿主能力。** Flow 自身的运行控制不用于节点递归调度。
-- **直接向发起者提问。** TUI 中 Action 可用 `flow_ask_form` 收集单选、多选或 Markdown 文本；若详情只在某个选择下适用，要在详情题声明 `showIf`。确认后回到原节点；取消不会代填，也不读取主聊天。Pi 标为 `model-only` 的宿主工具不能嵌套执行：Flow 会向主模型返回 `hostRequests`。由主模型按原参数真正调用，再用 `flow_continue {"id":"运行ID","requestId":"请求ID"}` 接回；多个匹配结果须指定 `toolCallId`。不接受模型转述或伪造的工具结果，不要为补回执重复执行有副作用的工具。
+- **顶层工具交接。** Pi 标为 `model-only` 的宿主工具不能嵌套执行：Flow 会向主模型返回 `hostRequests`。由主模型按原参数真正调用，再用 `flow_continue {"id":"运行ID","requestId":"请求ID"}` 接回；多个匹配结果须指定 `toolCallId`。不接受模型转述或伪造的工具结果，不要为补回执重复执行有副作用的工具。
 
 ### 预设 Action
 
@@ -114,7 +128,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 | `start` / `end` | 唯一起点默认 `out:null`；`flow_run.input` 按起点**输出口**传消息。终点默认 `in:any`，返回输入包，可有互斥终点。 |
 | `action` / `task` | `in:any → out:any`。无模板时原样传递（单入单出或同名多口）；变换或使用工具时填模板。 |
 | `decision` | `in:boolean`，只发 `yes:null` 或 `no:null`。可用 `test:"report.passed"` 取布尔字段，或用模板选择一个输出口。 |
-| `gate` | `in:any`；用 `question` 提问。发起者的 TUI 会直接提示，只有用户选“批准”或“拒绝”才走 `yes:null` 或 `no:null`。默认是暂不决定；`Esc` 保持等待，随后可用 `/flow answer 运行ID` 重开。 |
+| `gate` | `in:any`；用 `question` 提问。只有用户明确批准或拒绝才走 `yes:null` 或 `no:null`。print / JSON 只返回等待状态，不能批准；RPC 客户端可在原进程和分支内发送 `/flow answer 运行ID`。取消或未答时保持等待。 |
 | `fork` / `join` | fork 把一个输入复制到各 worker 输出口；join 为各 worker 声明输入口，默认发 `out:object`。 |
 
 ### 并行收束
@@ -129,7 +143,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 ### 旧图示例：两路回执，任意一路结束即可推进
 
-将以下 JSON 粘贴到 `/flow json 并行回执` 并保存；或调用 `flow_define`，设 `kind:"flow"`、`name:"并行回执"`、`definition` 为下列对象。再调用 `flow_run {"name":"并行回执"}`。两个 worker 各自调用模型，终点只收到先结束那一路的记录。
+调用 `flow_define`，设 `kind:"flow"`、`name:"并行回执"`、`definition` 为下列对象。再调用 `flow_run {"name":"并行回执"}`。两个 worker 各自调用模型，终点只收到先结束那一路的记录。
 
 ```json
 {
@@ -153,15 +167,25 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 ### 运行记录与边界
 
 - 启动时固定定义快照，修改只影响下次运行；不冻结外部文件、模型或工具。仅支持有向无环图。并行区须配对 `fork → worker → join`，worker 可由普通步骤串联，不支持嵌套 fork、跨组连线或提前 end；互斥分支汇合无需 join。
-- 关口可先查看完整输入。普通批准在原运行继续；要先与用户讨论就选“暂不决定”，需要由主会话实施、亲验再收尾则选“批准并交回主会话实施”。选择交回会立即记录批准，但不会触发下游，即使下一步是另一个关口或终点也会等待。主会话完成约定工作后，用 `flow_continue {"id":"原运行ID"}` 接回，不要重启。若从备用命令答复，后续需要工具时也用同一命令接回。`remaining:"finish"` 不挡下游，迟到任务需要宿主工具时仍需有效的调用上下文。
-- 主聊天折叠时只显示流程状态、待处理事项和结果；展开或进入看板，可按节点查内部调用。由主模型接单后发出的顶层工具仍可能显示原生工具行，宿主权限提示不会被隐藏。在全屏 TUI，运行中和完成后均可点击工具行展开；普通终端用“展开工具输出”（默认 `Ctrl+O`）。`/flow status [运行ID]` 打开看板，`←` / `→` 换节点，`Tab` 切总览，`Esc` 退出。卡片与看板会截取长值，`flow_status` 可读本分支的运行日志和迟到结果；旧日志缺拓扑时不借新定义补图。
+- 普通批准在原运行继续；若已交回主会话实施，完成约定工作后用 `flow_continue {"id":"原运行ID"}` 接回，不要重启。从 `/flow answer` 答复后，后续需要工具时也用 `flow_continue` 接回。`remaining:"finish"` 不挡下游，迟到任务需要宿主工具时仍需有效的调用上下文。`flow_status` 可读本分支的运行日志和迟到结果。
 - `flow_cancel` 或 `/flow cancel 运行ID` 请求取消。`drained:false` 表示可能仍在收尾，不要据此重做外部写操作。等待中的运行需要同一进程和分支；切换分支、退出或 reload 后日志保留，不自动重放。
 
 <!-- ldk:flow-guide:end -->
 
+<!-- ldk:flow-tui:start -->
+
+### 终端交互（仅 TUI）
+
+- **创建和编辑。** 用 `/flow new 兼容性检查` 创建并保存状态机，再用 `/flow start 兼容性检查` 进入起点。`/flow` 和 `/action` 的 `new` 默认创建状态定义，`new-graph` 创建旧版图或其 Action。`edit 名称` 按已有格式打开，`json 名称` 可直接粘贴原始 JSON。`/flow delete` 省略名称时从列表选择，默认取消。
+- **旧图工作台。** `↑` / `↓` 或单击选节点，`Enter` 看详情，`m` 打开菜单；`a` 添加、`e` 改属性、`l` 连线、`x` 断线、`c` 管理本图的 Action。窄窗或线路交叉时，`↳` 标目标、`↰` 标来源。`s` 或 `Ctrl+S` 保存；校验失败保留草稿，不覆盖外部修改。
+- **提问与关口。** Action 用 `flow_ask_form` 向发起者提问；条件追问须声明 `showIf`，取消不代填，也不读取主聊天。人工关口可查看完整输入；`Esc` 暂不决定，`/flow answer 运行ID` 可重开。选“批准并交回主会话实施”会记录批准，但直到 `flow_continue` 才触发下游。
+- **查看运行。** 全屏 TUI 点击工具行展开，普通终端用“展开工具输出”（默认 `Ctrl+O`）；宿主权限提示不会被隐藏。`/flow status [运行ID]` 打开看板，`←` / `→` 换节点，`Tab` 切总览，`Esc` 退出。长值会截取；完整记录用 `flow_status` 查看，旧日志缺拓扑时不借新定义补图。
+
+<!-- ldk:flow-tui:end -->
+
 ## 回复表单
 
-`ask_form` 用单选、多选或文本题收集用户的决定。工具启用时，TUI 引导模型把相关问题合成一份表单，即使单题也优先使用；不是遇到问号就弹窗。任务已明确、可自行查证或已授权判断时不必问；要求手写或在 print / JSON / RPC 模式下则用文字。
+`ask_form` 用单选、多选或文本题收集用户的决定。工具启用时，TUI 引导模型把相关问题合成一份表单，即使单题也优先使用；不是遇到问号就弹窗。任务已明确、可自行查证或已授权判断时不必问；要求手写时用文字。print / JSON / RPC 不注册表单工具，也不注入表单引导。TUI 恢复会话时遵从该分支已记录的工具选择，不会因重新加载插件而打开已关闭的表单。
 
 | 操作 | 按键 |
 |---|---|

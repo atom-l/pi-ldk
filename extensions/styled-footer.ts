@@ -18,7 +18,8 @@
  */
 
 import type { Usage } from '@earendil-works/pi-ai';
-import type { ExtensionAPI, ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { tuiOnly } from './mode.ts';
+import type { ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 // ---------------------------------------------------------------------------
@@ -146,7 +147,7 @@ function computeStats(ctx: ExtensionContext): Stats {
 // 扩展
 // ---------------------------------------------------------------------------
 
-export default function (pi: ExtensionAPI): void {
+export default tuiOnly((pi) => {
 	/** 最近一次事件的 ctx:底栏渲染需读 model / 用量,但 setFooter 的 factory 不带 ctx。 */
 	let latestCtx: ExtensionContext | undefined;
 	/** 用量缓存(按当前叶节点),避免每帧重扫全会话。 */
@@ -164,7 +165,6 @@ export default function (pi: ExtensionAPI): void {
 
 	function installFooter(ctx: ExtensionContext): void {
 		if (installed) return;
-		if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
 		installed = true;
 
 		ctx.ui.setFooter(
@@ -273,11 +273,6 @@ export default function (pi: ExtensionAPI): void {
 
 	// -- 事件:捕获最新 ctx(底栏要读 model/用量),并装上自定义底栏 ----------
 
-	pi.on("session_start", (_event, ctx) => {
-		latestCtx = ctx;
-		cache = undefined;
-		installFooter(ctx);
-	});
 	pi.on("session_tree", (_event, ctx) => {
 		latestCtx = ctx;
 		cache = undefined;
@@ -300,4 +295,9 @@ export default function (pi: ExtensionAPI): void {
 		latestCtx = undefined;
 		cache = undefined;
 	});
-}
+	return (ctx) => {
+		latestCtx = ctx;
+		cache = undefined;
+		installFooter(ctx);
+	};
+});

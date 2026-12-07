@@ -29,6 +29,7 @@ import type {
 	ExtensionContext,
 	CustomEntry,
 } from "@earendil-works/pi-coding-agent";
+import { headlessReceipt } from './mode.ts';
 import { statSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep, dirname } from "node:path";
@@ -150,7 +151,8 @@ export default function (pi: ExtensionAPI): void {
 	// -- 底栏状态 -----------------------------------------------------------
 
 	/** 把当前工作目录写入底栏状态位(非交互模式无底栏,静默忽略)。 */
-	function updateStatus(ctx: { ui?: { setStatus?: (key: string, text: string | undefined) => void } }): void {
+	function updateStatus(ctx: ExtensionContext): void {
+		if (ctx.mode !== "tui") return;
 		try {
 			ctx.ui?.setStatus?.("workdir", workDir ? `wd:${workDir}` : undefined);
 		} catch {
@@ -170,7 +172,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		try {
-			ctx?.ui?.setStatus?.("workdir", undefined);
+			if (ctx.mode === "tui") ctx.ui.setStatus("workdir", undefined);
 		} catch {
 			/* 忽略 */
 		}
@@ -193,13 +195,15 @@ export default function (pi: ExtensionAPI): void {
 		const base = workDir || ctx.cwd;
 		const abs = resolveDir(raw, base);
 		if (!isDirectory(abs)) {
-			ctx.ui.notify(`目录不存在或不是目录:${abs}`, "warning");
+			const message = `目录不存在或不是目录:${abs}`;
+			if (ctx.mode === "tui") ctx.ui.notify(message, "warning");
+			else headlessReceipt(pi, ctx, 'workdir-result', { error: message });
 			return false;
 		}
 		workDir = abs;
 		persist({ op: "wd_set", path: abs });
 		updateStatus(ctx);
-		ctx.ui.notify(`工作目录已切换到:${abs}`, "info");
+		if (ctx.mode === "tui") ctx.ui.notify(`工作目录已切换到:${abs}`, "info"); // headless: wd_set already contains the path
 		return true;
 	}
 
@@ -218,6 +222,11 @@ export default function (pi: ExtensionAPI): void {
 		const arg = raw.trim();
 		if (arg) {
 			setWorkDir(arg, ctx);
+			return;
+		}
+
+		if (ctx.mode !== "tui") {
+			headlessReceipt(pi, ctx, 'workdir-result', { error: 'Usage: /workdir <path>' });
 			return;
 		}
 
@@ -248,7 +257,7 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.registerCommand("workdir", {
 		description:
-			"切换会话的工作目录 / 工作范围:无参数弹出选项(切换子目录 / 输入路径 / 重置默认);也可 /workdir <路径> 直接指定",
+			"切换会话的工作目录 / 工作范围:/workdir <路径> 直接指定;在 TUI 中无参数弹出选项",
 		handler: workdirHandler,
 	});
 	pi.registerCommand("wd", {

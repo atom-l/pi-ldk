@@ -20,6 +20,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { ImageFailure, issueOf, type ImageIssue } from "./errors.ts";
 import { resolveOutputDir, imageFileStem } from './paths.ts';
 import { readFileSync } from "node:fs";
 import { link, mkdir, open, readFile, rm } from "node:fs/promises";
@@ -129,7 +130,7 @@ async function directRequest(urlStr: string, opts: RequestOptions): Promise<RawR
 		const res = await directRequestOnce(url, { ...opts, method, body });
 		const location = res.headers.location;
 		if (!location || ![301, 302, 303, 307, 308].includes(res.status) || !location) return res;
-		if (method !== 'GET' && method !== 'HEAD') throw new Error('Image generation redirect refused; configure the final endpoint. Request was not replayed.');
+		if (method !== 'GET' && method !== 'HEAD') throw new ImageFailure({ code: 'provider_http', status: res.status }, 'Image generation redirect refused; configure the final endpoint. Request was not replayed.');
 		url = new URL(location, url).toString();
 		if (res.status !== 307 && res.status !== 308) {
 			method = "GET";
@@ -350,7 +351,7 @@ export function readJsonc(path: string): Record<string, any> | undefined {
 	try {
 		return JSON.parse(stripJsonComments(content));
 	} catch (error) {
-		throw new Error(`Failed to parse ${path}: ${error instanceof Error ? error.message : error}`);
+		throw new ImageFailure({ code: 'config_error' }, `Failed to parse ${path}: ${error instanceof Error ? error.message : error}`);
 	}
 }
 
@@ -530,6 +531,7 @@ export interface GenerateResult {
 	entry: ImageModelEntry;
 	saved: SavedImage[];
 	errors: string[];
+	issues: ImageIssue[];
 	usage?: UsageLike & { cost?: import('@earendil-works/pi-ai').Usage['cost'] };
 	text: string;
 }
@@ -811,6 +813,11 @@ const EXT_BY_MIME: Record<string, string> = {
 	"image/avif": "avif",
 };
 
+/** Provider-supplied MIME metadata can be arbitrary text (or even a JSON object). */
+export function receiptMimeType(mimeType: string): string {
+	return typeof mimeType === 'string' && Object.hasOwn(EXT_BY_MIME, mimeType) ? mimeType : 'application/octet-stream';
+}
+
 export function extForMime(mimeType: string | undefined): string {
 	return EXT_BY_MIME[mimeType ?? ""] ?? "png";
 }
@@ -846,7 +853,7 @@ const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 
 export async function downloadImage(url: string, signal?: AbortSignal): Promise<{ data: string; mimeType: string }> {
 	const res = await httpRequest(url, { signal, maxBytes: MAX_DOWNLOAD_BYTES });
-	if (res.status < 200 || res.status >= 300) throw new Error(`failed to download ${url}: HTTP ${res.status}`);
+	if (res.status < 200 || res.status >= 300) throw new ImageFailure({ code: 'download_http', status: res.status }, `failed to download ${url}: HTTP ${res.status}`);
 	const contentType = res.headers["content-type"]?.split(";")[0].trim();
 	const mimeType = contentType?.startsWith("image/")
 		? contentType
@@ -893,19 +900,23 @@ export async function writeUniqueFile(dir: string, name: string, data: Buffer, m
 export async function saveImages(
 	rawImages: RawImage[],
 	opts: { cwd: string; outputDir: string; fileName?: string; prompt: string; signal?: AbortSignal },
-): Promise<{ saved: SavedImage[]; errors: string[] }> {
+): Promise<{ saved: SavedImage[]; errors: string[]; issues: ImageIssue[] }> {
 	const saved: SavedImage[] = [];
 	const errors: string[] = [];
+	const issues: ImageIssue[] = [];
 	const dir = resolveOutputDir(opts.cwd, opts.outputDir);
 	await mkdir(dir, { recursive: true });
 
 	for (let i = 0; i < rawImages.length; i++) {
 		const raw = rawImages[i];
+		let fallback: ImageIssue = { code: "save_failed" };
 		try {
 			let data: string;
 			let mimeType: string;
 			if (raw.kind === "url") {
+				fallback = { code: "download_failed" };
 				const downloaded = await downloadImage(raw.url, opts.signal);
+				fallback = { code: "save_failed" };
 				data = downloaded.data;
 				mimeType = downloaded.mimeType;
 			} else {
@@ -926,10 +937,11 @@ export async function saveImages(
 			const path = await writeUniqueFile(dir, name, buffer);
 			saved.push({ path, mimeType, bytes: buffer.length, data });
 		} catch (error) {
+			issues.push(issueOf(error, fallback));
 			errors.push(`image ${i + 1}: ${error instanceof Error ? error.message : error}`);
 		}
 	}
-	return { saved, errors };
+	return { saved, errors, issues };
 }
 
 /* ------------------------------------------------------------------ */
@@ -986,10 +998,10 @@ export async function generateLegacy(options: GenerateOptions, entry: ImageModel
 	onProgress(`Using ${entry.key} to generate ${count} image(s)...`);
 
 	if (options.referenceImages?.length && (api === 'images' || api === 'openai-images')) {
-		throw new Error('This legacy images endpoint cannot accept referenceImages; no generation request was sent.');
+		throw new ImageFailure({ code: 'invalid_options' }, 'This legacy images endpoint cannot accept referenceImages; no generation request was sent.');
 	}
 	if ((api === 'anthropic' || api === 'anthropic-messages') && (count > 1 || options.size)) {
-		throw new Error('Legacy Anthropic messages do not support per-call size/count overrides; no generation request was sent.');
+		throw new ImageFailure({ code: 'invalid_options' }, 'Legacy Anthropic messages do not support per-call size/count overrides; no generation request was sent.');
 	}
 	const referenceImages: ReferenceImage[] = [];
 	for (const ref of options.referenceImages ?? []) {
@@ -1022,25 +1034,25 @@ export async function generateLegacy(options: GenerateOptions, entry: ImageModel
 	);
 	const responseText = response.buffer.toString("utf-8");
 	if (response.status < 200 || response.status >= 300) {
-		throw new Error(`Image model request failed (HTTP ${response.status}): ${responseText.slice(0, 2000)}`);
+		throw new ImageFailure({ code: 'provider_http', status: response.status }, `Image model request failed (HTTP ${response.status}): ${responseText.slice(0, 2000)}`);
 	}
 
 	let json: any;
 	try {
 		json = JSON.parse(responseText);
 	} catch {
-		throw new Error(`Image model returned non-JSON response: ${responseText.slice(0, 500)}`);
+		throw new ImageFailure({ code: 'invalid_response' }, `Image model returned non-JSON response: ${responseText.slice(0, 500)}`);
 	}
 
 	const rawImages = extractImages(json);
 	if (rawImages.length === 0) {
-		throw new Error(
+		throw new ImageFailure({ code: 'no_images' },
 			`No images found in the model response. Response preview: ${responseText.slice(0, 500)}`,
 		);
 	}
 
 	onProgress(`Received ${rawImages.length} image(s), saving...`);
-	const { saved, errors } = await saveImages(rawImages, {
+	const { saved, errors, issues } = await saveImages(rawImages, {
 		cwd: options.cwd,
 		outputDir,
 		fileName: options.fileName,
@@ -1048,7 +1060,7 @@ export async function generateLegacy(options: GenerateOptions, entry: ImageModel
 		signal, // merged timeout+caller signal, so timeoutMs also covers the download phase
 	});
 	if (saved.length === 0) {
-		throw new Error(`Images were returned but could not be saved: ${errors.join("; ")}`);
+		throw new ImageFailure(issues[0] ?? { code: 'save_failed' }, `Images were returned but could not be saved: ${errors.join("; ")}`);
 	}
 	warnings.push(...errors);
 
@@ -1062,6 +1074,7 @@ export async function generateLegacy(options: GenerateOptions, entry: ImageModel
 		entry,
 		saved,
 		errors: warnings,
+		issues,
 		usage: mapUsage(json.usage),
 		text: lines.join("\n"),
 	};

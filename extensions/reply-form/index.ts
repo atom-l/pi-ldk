@@ -1,8 +1,7 @@
-import type { AgentToolResult, ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { tuiOnly } from '../mode.ts';
+import { parseArgs, type AgentToolResult, type ExtensionAPI, type ExtensionContext, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Draft, FOLLOWUP_GUIDE, FORM_LABEL, formParams, parseForm, type Answer, type Form } from './model.ts';
-import { createReplyUI } from './ui.ts';
-import { fileAutocompleteSource } from './autocomplete.ts';
 
 // Pi omits its standard tools/rules sections when a custom system prompt is used.
 // A small, TUI-only section keeps the decision rule visible without changing the loadout.
@@ -13,7 +12,7 @@ const FORM_POLICY = [
 	'请求已经明确、答案可自行查证或用户已授权你判断时，直接推进，不制造问题。用户明确要求手写或纯文字时按其要求，不弹表单。',
 ].join('\n');
 
-type Dismissal = 'manual' | 'unavailable' | 'interrupted';
+type Dismissal = 'manual' | 'interrupted';
 type Details = { status: 'submitted'; answers: Answer[] } | { status: Dismissal };
 type Outcome = 'submitted' | 'manual' | 'interrupted';
 
@@ -22,7 +21,7 @@ function result(body: string, details: Details, terminate = false): AgentToolRes
 }
 
 // No values from Draft (not even effective defaults) cross the tool boundary on dismissal.
-function written(form: Form, status: 'manual' | 'unavailable') {
+function written(form: Form) {
 	// Refer to the original numbering: the user has not submitted a branch.
 	// Describe each rule instead of exposing draft values or choosing a path for them.
 	const numbers = new Map(form.questions.map((q, i) => [q.id, i + 1]));
@@ -30,15 +29,32 @@ function written(form: Form, status: 'manual' | 'unavailable') {
 		const when = q.showIf ? `仅当第 ${numbers.get(q.showIf.questionId)} 题适用且答案为「${q.showIf.equals}」时回答：` : '';
 		return `${i + 1}. ${when}${q.prompt}${q.options ? `\n   选项：${q.options.join(' / ')}` : ''}`;
 	});
-	const notice =
-		status === 'manual'
-			? '已切换为手写。没有提交表单或接受默认答案；请在原输入框回复。'
-			: `当前无法打开${FORM_LABEL}。请把以下问题作为普通消息呈现给用户，等待书面回复；不要代答或再次打开表单。`;
-	return result(`${notice}\n\n${lines.join('\n\n')}`, { status }, status === 'manual');
+	const notice = '已切换为手写。没有提交表单或接受默认答案；请在原输入框回复。';
+	return result(`${notice}\n\n${lines.join('\n\n')}`, { status: 'manual' }, true);
 }
 const interrupted = () => result(`${FORM_LABEL}已中断；没有提交任何回答。`, { status: 'interrupted' }, true);
 
-export default function replyFormExtension(pi: ExtensionAPI) {
+// Pi retains selected, not-yet-registered tools until they arrive. If this branch
+// already knew the form (or this is a reload), let Pi's pending selection activate
+// it. Default-activating it here would undo an explicit removal. Never replace the
+// active set: other extensions may still be registering their own pending tools.
+function formDefaultActive(pi: ExtensionAPI, ctx: ExtensionContext, event: SessionStartEvent): boolean {
+	if (event.reason === 'reload' || ctx.sessionManager.getBranch().some(entry => {
+		if (entry.type !== 'message' || entry.message.role !== 'system') return false;
+		const { toolsAdded, toolsRemoved } = entry.message;
+		return toolsAdded?.some(t => t.name === 'ask_form') || toolsRemoved?.some(t => t.name === 'ask_form');
+	})) return false;
+
+	// No recorded preference: default on, except for an explicit opt-out. The
+	// extension API does not expose CLI tool modifiers. Use Pi's parser (including
+	// its `--` delimiter), never infer TUI mode or change a host allow/exclude list.
+	const formModifier = (entries?: readonly string[]) => entries?.findLast(t => t === '-ask_form' || t === '+ask_form');
+	const preference = formModifier(parseArgs(process.argv.slice(2)).tools) ?? formModifier(pi.getSettings().defaultTools);
+	return preference !== '-ask_form';
+}
+
+export default tuiOnly(async (pi, ctx, event) => {
+	const [{ createReplyUI }, { fileAutocompleteSource }] = await Promise.all([import('./ui.ts'), import('./autocomplete.ts')]);
 	const autocomplete = fileAutocompleteSource();
 	let active: AbortController | undefined;
 	let awaitingWritten = false;
@@ -48,10 +64,6 @@ export default function replyFormExtension(pi: ExtensionAPI) {
 		awaitingWritten = false;
 		previous?.abort();
 	};
-	pi.on('session_start', (_event, ctx) => {
-		reset();
-		autocomplete.capture(ctx);
-	});
 	pi.on('session_shutdown', reset);
 	pi.on('session_tree', reset);
 	pi.on('before_agent_start', (event, ctx) => {
@@ -81,13 +93,13 @@ export default function replyFormExtension(pi: ExtensionAPI) {
 			'In the interactive terminal, use ask_form instead of asking for a decision in prose, even for one question. Batch related questions in one standalone call. Respect a request for plain text; when no user input is needed, proceed without asking.',
 		],
 		exposure: 'model-only',
+		defaultActive: formDefaultActive(pi, ctx, event),
 		executionMode: 'sequential',
 		parameters: formParams,
 		async execute(_id, args, signal, _update, ctx) {
-			if (signal?.aborted) return interrupted();
+			if (signal?.aborted || ctx.mode !== 'tui' || !ctx.hasUI) return interrupted();
 			const form = parseForm(args);
-			if (ctx.mode !== 'tui' || !ctx.hasUI) return written(form, 'unavailable');
-			if (awaitingWritten) return written(form, 'manual');
+			if (awaitingWritten) return written(form);
 			if (active) throw new Error('Another reply form is already awaiting user input.');
 			const draft = new Draft(form);
 			const controller = new AbortController();
@@ -112,7 +124,7 @@ export default function replyFormExtension(pi: ExtensionAPI) {
 				if (controller.signal.aborted || active !== controller) return interrupted();
 				if (outcome === 'manual') {
 					awaitingWritten = true;
-					return written(form, 'manual');
+					return written(form);
 				}
 				if (outcome !== 'submitted') return interrupted();
 				return result(draft.preview(), { status: 'submitted', answers: draft.answers() });
@@ -128,4 +140,8 @@ export default function replyFormExtension(pi: ExtensionAPI) {
 			return new Text(theme.fg('toolTitle', theme.bold(FORM_LABEL)), 0, 0);
 		},
 	});
-}
+	return (ctx) => {
+		reset();
+		autocomplete.capture(ctx);
+	};
+});

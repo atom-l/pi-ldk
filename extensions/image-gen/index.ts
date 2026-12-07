@@ -10,8 +10,11 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { headlessReceipt } from '../mode.ts';
 import {
 	type GenerateOptions,
+	type GenerateResult,
+	receiptMimeType,
 	type ImageModelEntry,
 	type ResolvedAuth,
 	type SavedImage,
@@ -19,6 +22,7 @@ import {
 	selectModel,
 } from "./core.ts";
 
+import { issueOf, type ImageIssue } from './errors.ts';
 import { catalog, generate, preferredBackend, type Choice } from './backend.ts';
 import { imagineTokens } from './paths.ts';
 
@@ -94,8 +98,40 @@ const GenerateParams = Type.Object({
 interface GenerateDetails {
 	model: string;
 	prompt: string;
-	files: { path: string; mimeType: string; bytes: number }[];
+	files: Pick<SavedImage, "path" | "mimeType" | "bytes">[];
 	errors: string[];
+}
+
+// Receipt messages are rendered from public fields, never from Error.message,
+// GenerateResult.text or its free-form errors (including on partial success).
+function describeIssue(issue: ImageIssue): string {
+	switch (issue.code) {
+		case 'provider_http': return `Image provider request failed (HTTP ${issue.status}).`;
+		case 'download_http': return `Image download failed (HTTP ${issue.status}).`;
+		case 'download_failed': return 'Image download failed.';
+		case 'invalid_options': return 'Invalid /imagine options. Check the model, size, count and output directory.';
+		case 'invalid_response': return 'Image provider returned an invalid response.';
+		case 'no_images': return 'Image provider returned no images.';
+		case 'config_error': return 'Image model configuration could not be read.';
+		case 'model_unavailable': return 'Image model unavailable. Check /imagine list.';
+		case 'save_failed': return 'Could not save the generated image.';
+		case 'generation_failed': return 'Image generation failed.';
+		case 'cancelled': return 'Image generation cancelled.';
+	}
+}
+
+function receiptModel(key: string): string {
+	// A registry ID is useful to clients; a URL, query or arbitrary prose is not.
+	return /^[\p{L}\p{N}_.:@-]+(?:\/[\p{L}\p{N}_.:@-]+)+$/u.test(key) ? key : '(configured model)';
+}
+
+function generatedReceipt({ entry, saved, issues }: GenerateResult) {
+	const files = saved.map(({ path, mimeType, bytes }) => ({ path, mimeType: receiptMimeType(mimeType), bytes }));
+	const model = receiptModel(entry.key);
+	const message = [`Generated ${files.length} image(s) with ${model}:`, ...files.map(f => f.path), ...issues.map(describeIssue)].join('\n');
+	return issues.length
+		? { level: 'warning', code: 'partial_success', model, files, message, issues }
+		: { level: 'info', code: 'generated', model, files, message };
 }
 
 function toResultContent(text: string, saved: SavedImage[], previewImages: number): ResultContent[] {
@@ -179,15 +215,15 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 	/* Command: /imagine                                              */
 	/* -------------------------------------------------------------- */
 
-	const notify = (ctx: ExtensionContext, message: string, type?: "info" | "warning" | "error") => {
-		if (ctx.hasUI) ctx.ui.notify(message, type);
-		else console.log(`[image-gen] ${message}`);
-	};
+	const failureReceipt = (ctx: ExtensionContext, issue: ImageIssue) =>
+		headlessReceipt(pi, ctx, 'image-gen-result', {
+			level: issue.code === 'cancelled' ? 'info' : 'error', message: describeIssue(issue), ...issue,
+		});
 
 	/** Live progress panel: spinner + elapsed time + stage, refreshed twice a
 	 *  second so a multi-minute image request never looks like a hang. */
 	const startProgress = (ctx: ExtensionContext, title: string) => {
-		const enabled = ctx.hasUI;
+		const enabled = ctx.mode === "tui";
 		const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 		const started = Date.now();
 		let stage = "准备中...";
@@ -253,11 +289,15 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 
 	pi.registerCommand("imagine", {
 		description:
-			"Generate images interactively: /imagine [prompt] — pickers ask for model, size, and count. " +
-			"Flags skip the matching picker (model=provider/id size=2K out=dir; legacy example: size=1024x1024 n=2). /imagine list shows configured models.",
+			"Generate images: /imagine <prompt> [model=provider/id size=2K n=1 out=dir]; /imagine list shows models. " +
+			"In the TUI, omitted options can be picked interactively.",
 		handler: async (args, ctx) => {
 			let tokens: string[];
-			try { tokens = imagineTokens(args); } catch (error) { notify(ctx, String(error), 'error'); return; }
+			try { tokens = imagineTokens(args); } catch (error) {
+				if (ctx.mode === 'tui') ctx.ui.notify(String(error), 'error');
+				else failureReceipt(ctx, { code: 'invalid_options' });
+				return;
+			}
 			if (tokens[0] === "list" || tokens[0] === "models") {
 				// Must never throw out of the handler: a malformed models.json
 				// degrades to an error notice, like the extension entry point.
@@ -265,9 +305,14 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 				try {
 					list = await catalog(ctx);
 				} catch (error) {
-					const message = `models.json could not be read: ${error instanceof Error ? error.message : error}`;
-					if (ctx.hasUI) ctx.ui.notify(message, "error");
-					else console.log(message);
+					if (ctx.mode === 'tui') ctx.ui.notify(`models.json could not be read: ${error instanceof Error ? error.message : error}`, 'error');
+					else failureReceipt(ctx, { code: 'config_error' });
+					return;
+				}
+				if (ctx.mode !== 'tui') {
+					const models = list.map(e => ({ model: receiptModel(e.key), backend: preferredBackend(e), default: e.gen.default === true }));
+					const message = models.length ? 'Image models:\n' + models.map(m => `${m.model} (${m.backend}${m.default ? ', default' : ''})`).join('\n') : 'No available image models.';
+					headlessReceipt(pi, ctx, 'image-gen-result', { level: models.length ? 'info' : 'warning', code: 'model_list', message, models });
 					return;
 				}
 				const lines = list.map((e) => {
@@ -284,8 +329,7 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 				const message = lines.length
 					? `Image models:\n${lines.join("\n")}`
 					: 'No available Pi image model or legacy imageGeneration entry.';
-				if (ctx.hasUI) ctx.ui.notify(message, lines.length ? "info" : "warning");
-				else console.log(message);
+				ctx.ui.notify(message, lines.length ? "info" : "warning");
 				return;
 			}
 
@@ -311,13 +355,13 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 			let prompt = promptParts.join(" ").trim();
 			let entries: Choice[] | undefined;
 
-			if (ctx.hasUI) {
+			if (ctx.mode === "tui") {
 				// Interactive flow: prompt → model → size → count. A provided flag
 				// skips its picker; Esc in any picker cancels the whole run.
 				if (!prompt) {
 					prompt = ((await ctx.ui.input("图片提示词", "一只雪地里的水彩风格小狐狸")) ?? "").trim();
 					if (!prompt) {
-						notify(ctx, "已取消", "info");
+						ctx.ui.notify("已取消", "info");
 						return;
 					}
 				}
@@ -325,11 +369,11 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 				try {
 					entries = await catalog(ctx);
 				} catch (error) {
-					notify(ctx, `models.json could not be read: ${error instanceof Error ? error.message : error}`, "error");
+					ctx.ui.notify(`models.json could not be read: ${error instanceof Error ? error.message : error}`, "error");
 					return;
 				}
 				if (entries.length === 0) {
-					notify(ctx, '没有可用的 Pi 图片模型或旧 imageGeneration 模型。请检查提供商凭据或模型配置。', "warning");
+					ctx.ui.notify('没有可用的 Pi 图片模型或旧 imageGeneration 模型。请检查提供商凭据或模型配置。', "warning");
 					return;
 				}
 
@@ -340,27 +384,27 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 						const options = entries.map((e) => `${e.key}${e.gen.default ? " (默认)" : ""}`);
 						const picked = await ctx.ui.select("选择生图模型", options);
 						if (!picked) {
-							notify(ctx, "已取消", "info");
+							ctx.ui.notify("已取消", "info");
 							return;
 						}
 						const index = options.indexOf(picked);
-						modelKey =
-							(index >= 0 ? entries[index]?.key : entries.find((e) => picked.startsWith(e.key))?.key) ?? entries[0].key;
+						if (index < 0) { ctx.ui.notify("已取消", "info"); return; }
+						modelKey = entries[index].key;
 					}
 				}
 
 				const selection = selectModel(entries, modelKey);
 				const selected = selection.entry as Choice | undefined;
-				if (!selected) { notify(ctx, selection.error ?? `找不到图片模型：${modelKey}`, 'error'); return; }
+				if (!selected) { ctx.ui.notify(selection.error ?? `找不到图片模型：${modelKey}`, 'error'); return; }
 				if (!size && selected.legacy) {
 					const picked = await ctx.ui.select("选择尺寸", SIZE_CHOICES);
 					if (!picked) {
-						notify(ctx, "已取消", "info");
+						ctx.ui.notify("已取消", "info");
 						return;
 					}
 					if (picked.startsWith("自定义")) {
 						size = (await ctx.ui.input("自定义尺寸（如 1280x720）", "1280x720"))?.trim();
-						if (!size) { notify(ctx, '已取消', 'info'); return; }
+						if (!size) { ctx.ui.notify('已取消', 'info'); return; }
 					} else if (!picked.startsWith("默认")) {
 						size = picked.split(" ")[0];
 					}
@@ -373,14 +417,14 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 						const options = [1, 2, 3, 4].filter((n) => n <= maxImages).map(String);
 						const picked = await ctx.ui.select("生成张数", options);
 						if (!picked) {
-							notify(ctx, "已取消", "info");
+							ctx.ui.notify("已取消", "info");
 							return;
 						}
 						count = Number(picked);
 					}
 				}
 			} else if (!prompt) {
-				notify(ctx, "Usage: /imagine <prompt>  (interactive pickers need a UI session)", "warning");
+				headlessReceipt(pi, ctx, 'image-gen-result', { level: 'warning', code: 'usage', message: 'Usage: /imagine <prompt>  (interactive pickers need a UI session)' });
 				return;
 			}
 
@@ -397,11 +441,14 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 					resolveAuth: (entry) => resolveAuth(ctx, entry),
 					onProgress: (message) => progress.setStage(message),
 				}, entries);
-				const summary = `${result.text}\n(共 ${formatBytes(result.saved.reduce((sum, img) => sum + img.bytes, 0))},耗时 ${progress.elapsed()})`;
-				notify(ctx, summary, "info");
+				if (ctx.mode === 'tui') {
+					const summary = `${result.text}\n(共 ${formatBytes(result.saved.reduce((sum, img) => sum + img.bytes, 0))},耗时 ${progress.elapsed()})`;
+					ctx.ui.notify(summary, 'info');
+				} else headlessReceipt(pi, ctx, 'image-gen-result', generatedReceipt(result));
 			} catch (error) {
-				if (ctx.signal?.aborted) notify(ctx, "已取消", "info");
-				else notify(ctx, `生图失败(耗时 ${progress.elapsed()}): ${error instanceof Error ? error.message : error}`, "error");
+				if (ctx.mode !== 'tui') failureReceipt(ctx, ctx.signal?.aborted ? { code: 'cancelled' } : issueOf(error));
+				else if (ctx.signal?.aborted) ctx.ui.notify('已取消', 'info');
+				else ctx.ui.notify(`生图失败(耗时 ${progress.elapsed()}): ${error instanceof Error ? error.message : error}`, 'error');
 			} finally {
 				progress.stop();
 			}
