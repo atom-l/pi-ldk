@@ -172,6 +172,18 @@ export class MarkdownEditor extends CustomEditor {
 	/** Return true only when the current input is a command Pi can execute. */
 	shouldSubmitCommand: ((text: string) => boolean) | undefined;
 
+	protected override renderTopBorder(width: number, hiddenLineCount: number): string {
+		const border = super.renderTopBorder(width, hiddenLineCount);
+		// Replace only free border cells: keep Pi's colors, scroll count and editor geometry.
+		for (const label of ['── Markdown ', ' MD ']) {
+			const fill = '─'.repeat(label.length);
+			if (border.includes(fill)) return border.replace(fill, label);
+		}
+		// When the native scroll hint fills the border, abbreviate both instead of losing the count.
+		const compact = hiddenLineCount > 0 ? `MD ↑${hiddenLineCount}` : 'MD';
+		return this.borderColor(compact.slice(0, width).padEnd(width, '─'));
+	}
+
 	override handleInput(data: string): void {
 		if (matchesKey(data, "shift+enter")) {
 			this.onRequestSubmit?.();
