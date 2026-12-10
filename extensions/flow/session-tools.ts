@@ -1,5 +1,6 @@
 import { validateToolArguments, type Tool, type ToolCall, type ToolResultMessage } from '@earendil-works/pi-ai';
 import type { ExtensionContext, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import { childDeclarationError } from '../mcp-declaration.ts';
 import type { FlowLocalTool, FlowRuntime } from './runtime-types.ts';
 import type { ActionCatalog } from './tool-catalog.ts';
 
@@ -32,17 +33,24 @@ export function actionToolset(
 	const host = (runtime || required.length) && hasToolHost(ctx) ? ctx : undefined;
 	// tools is Pi’s guarded, live registry getter. Never execute on this context after
 	// detachment: a long-running Flow leases the currently attached caller via withHost.
-	const available = host?.tools.filter((t) => visible(t.name)).map(declare) ?? [];
+	const available = host?.tools.filter((t) => visible(t.name)) ?? [];
 	const declarations: Tool[] = [];
 	const callable = new Map(available.map((t) => [t.name, t]));
 	for (const name of runtime ? callable.keys() : required) {
 		const tool = callable.get(name);
 		if (!tool) continue;
-		declarations.push(tool);
+		const error = childDeclarationError(tool);
+		if (error) {
+			if (required.includes(name)) throw fail(error);
+			continue;
+		}
+		declarations.push(declare(tool));
 		handlers.set(name, (call) => async (s) => {
 			const execute = async (current: ExtensionToolContext) => {
-				if (!visible(name) || !current.tools.some((t) => t.name === name))
-					throw fail(`tool is no longer callable: ${name}`);
+				const live = current.tools.find((t) => t.name === name);
+				if (!visible(name) || !live) throw fail(`tool is no longer callable: ${name}`);
+				const error = childDeclarationError(live);
+				if (error) throw fail(error);
 				const { result, isError } = await current.executeTool(name, call.arguments, { signal: s });
 				return { content: result.content, isError, terminate: result.terminate };
 			};

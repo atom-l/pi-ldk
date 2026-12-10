@@ -76,7 +76,7 @@ const GenerateParams = Type.Object({
 	),
 	count: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, description: "Number of images to generate (default 1)." })),
 	size: Type.Optional(
-		Type.String({ description: 'Optional resolution. For a native Pi 1.7 OpenRouter or Radius image model use a provider-supported tier such as "2K". Pixel dimensions such as "1024x1024" require a legacy imageGeneration backend.' }),
+		Type.String({ description: 'Optional resolution. For a native OpenRouter or Radius image model use a provider-supported tier such as "2K". Pixel dimensions such as "1024x1024" require a legacy imageGeneration backend.' }),
 	),
 	referenceImages: Type.Optional(
 		Type.Array(Type.String(), {
@@ -93,6 +93,14 @@ const GenerateParams = Type.Object({
 	fileName: Type.Optional(
 		Type.String({ description: "Base file name without extension (default derived from the prompt and timestamp)." }),
 	),
+});
+
+// Pi 1.9 exposes this signature through api("generate_image"). Scripts need the
+// saved files, not base64 previews, private prompts or raw provider diagnostics.
+const GenerateOutput = Type.Object({
+	model: Type.String(),
+	files: Type.Array(Type.Object({ path: Type.String(), mimeType: Type.String(), bytes: Type.Integer({ minimum: 0 }) })),
+	issues: Type.Array(Type.Object({ code: Type.String(), status: Type.Optional(Type.Integer()) })),
 });
 
 interface GenerateDetails {
@@ -125,9 +133,16 @@ function receiptModel(key: string): string {
 	return /^[\p{L}\p{N}_.:@-]+(?:\/[\p{L}\p{N}_.:@-]+)+$/u.test(key) ? key : '(configured model)';
 }
 
-function generatedReceipt({ entry, saved, issues }: GenerateResult) {
-	const files = saved.map(({ path, mimeType, bytes }) => ({ path, mimeType: receiptMimeType(mimeType), bytes }));
-	const model = receiptModel(entry.key);
+function imageOutput({ entry, saved, issues }: GenerateResult) {
+	return {
+		model: receiptModel(entry.key),
+		files: saved.map(({ path, mimeType, bytes }) => ({ path, mimeType: receiptMimeType(mimeType), bytes })),
+		issues,
+	};
+}
+
+function generatedReceipt(result: GenerateResult) {
+	const { model, files, issues } = imageOutput(result);
 	const message = [`Generated ${files.length} image(s) with ${model}:`, ...files.map(f => f.path), ...issues.map(describeIssue)].join('\n');
 	return issues.length
 		? { level: 'warning', code: 'partial_success', model, files, message, issues }
@@ -162,6 +177,7 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 			"Set referenceImages to existing image files when the task is editing or style transfer instead of plain generation.",
 		],
 		parameters: GenerateParams,
+		outputSchema: GenerateOutput,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const options: GenerateOptions = {
@@ -199,6 +215,7 @@ export default function imageGenExtension(pi: ExtensionAPI) {
 
 			return {
 				content: toResultContent(resultText, result.saved, previewImages),
+				structuredContent: imageOutput(result),
 				details,
 				usage: result.usage
 					? {

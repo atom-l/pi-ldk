@@ -9,7 +9,7 @@ pi install git:github.com/atom-l/pi-ldk        # 安装；加 @<tag 或提交> �
 pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 settings
 ```
 
-已在 **Pi 1.8.0** 上验证。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
+当前支持基准为 **Pi 1.9.0**。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
 
 ### 只加载部分扩展
 
@@ -21,7 +21,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 `[]` 不加载该类资源；`!pattern` 排除匹配项，`+path` / `-path` 精确包含 / 排除。调试本地扩展示例：`pi -e ./pi-ldk/extensions/session-agents`（从仓库父目录运行）。
 
-## 无头运行（Pi 1.8.0）
+## 无头运行
 
 直接使用 `pi -p`、`pi --mode json` 或 `pi --mode rpc`，无需额外配置。
 
@@ -51,7 +51,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 ## MCP 和图片配置
 
-**MCP：不必迁移。** 新服务可直接配在 Pi 的 `mcp.json`。适配器仍读全局（默认 `~/.pi/agent/mcp-adapter.json`）和受信项目的 `.pi/mcp-adapter.json`；原生同名条目优先，`-` 与 `_` 视为同名。默认由 Pi 连接并发现工具；适配器顶层 `startupWait: false` 将注册推迟到首轮。旧 `directTools`、数组 `command`、`environment` 以及 `exposure` / `toolExposure` 中的 `codemode-deferred`（按 `codemode` 处理）仍可用。在 Pi 1.8 上，原生和适配器配置中均可显式设置 `"protocol":"2026-07-28"` 使用无状态 MCP；不设置时由 Pi 自动协商。Linux 和 Windows 的 stdio `command` 都只放可执行文件（路径可含空格），参数逐项放入 `args` 数组，不要把 `npx -y foo` 整串当作命令。
+**MCP：不必迁移。** 新服务可直接配在 Pi 的 `mcp.json`。适配器仍读全局（默认 `~/.pi/agent/mcp-adapter.json`）和受信项目的 `.pi/mcp-adapter.json`；原生同名条目优先，`-` 与 `_` 视为同名。默认由 Pi 连接并发现工具；适配器顶层 `startupWait: false` 将注册推迟到首轮。旧 `directTools`、数组 `command`、`environment` 以及 `exposure` / `toolExposure` 中的 `codemode-deferred`（按 `codemode` 处理）仍可用。原生和适配器配置中均可显式设置 `"protocol":"2026-07-28"` 使用无状态 MCP；不设置时由 Pi 自动协商。Linux 和 Windows 的 stdio `command` 都只放可执行文件（路径可含空格），参数逐项放入 `args` 数组，不要把 `npx -y foo` 整串当作命令。
 
 旧增强均为**逐服务、默认关闭**，只配在 `mcp-adapter.json`：`compat.callProxy` 提供 `mcp_call__服务名`，`compat.usageGuide` 附工具说明，`compat.queryGuard` 检查查询参数。例如：
 
@@ -59,14 +59,17 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 {"mcpServers":{"docs":{"url":"https://example.com/mcp","compat":{"callProxy":true}}}}
 ```
 
+已启用 Code Mode 时，用 `return await api("mcp__docs")` 查看 `docs` 服务的工具签名。含 `$vectorSearch` 等无法直接声明给模型的参数时，通过脚本调用，保留原参数名。
+
 代理默认不重试；显式 `retries` 也只对服务端声明只读且非破坏性的工具生效。改适配器配置用 `/mcp-adapter reload`；改原生配置用 `/reload`。
 
 **图片：** `/imagine [提示词]` 按可用模型和配置显示选择器；用 `model=provider/id`、`size=尺寸`、`n=张数` 显式指定参数，`out=目录` 指定输出。`/imagine list`（或 `/imagine models`）列出模型和首选后端。模型用 `generate_image`，编辑已有图片用 `referenceImages`；两个入口都返回实际文件路径，不需要 Code Mode。
 
 - Pi registry 中凭证可用的 `image` 模型无需 `imageGeneration: true`；旧网关、`imageGeneration` 和 `PI_IMAGE_GEN_MODEL` 仍可用。不同提供商模型重名时写完整 `provider/model-id`。项目模型配置只在受信项目读取，不自动改写配置。
-- 默认单张优先原生。Pi 1.8 的原生 OpenRouter / Radius 图片模型可用 `size=2K` 等分辨率档位（以模型支持为准）。OpenRouter 原生 API 中，`openrouter-chat-images` 对应 `/chat/completions`，`openrouter-images` 对应 `/images`。若曾在 `models.json` 手写 `"api":"openrouter-images"` **表示聊天端点**，升级时请改用 `openrouter-chat-images`；宿主会迁移自己的模型缓存，LDK 不改写用户配置。
+- 默认单张优先原生。Pi 的原生 OpenRouter / Radius 图片模型可用 `size=2K` 等分辨率档位（以模型支持为准）。OpenRouter 原生 API 中，`openrouter-chat-images` 对应 `/chat/completions`，`openrouter-images` 对应 `/images`。若曾在 `models.json` 手写 `"api":"openrouter-images"` **表示聊天端点**，升级时请改用 `openrouter-chat-images`；宿主会迁移自己的模型缓存，LDK 不改写用户配置。
 - `1024x1024` 等像素尺寸和多张仍用旧 `imageGeneration` 配置，不猜测换算，不把一次多张拆成多次请求。保留已配置的旧传输；旧生成 POST 不跟随重定向，原生失败不换后端重发。
 - 默认写 `generated-images/`。相对输出目录不能含 `..`；可用绝对路径。Windows 可用完整盘符（如 `/imagine out="D:\My Pictures\成品" 雪山`）或标准 UNC 路径，不用 `D:成品`。同名文件不覆盖；文件名可能经清理，以返回路径为准。
+- 已启用 Code Mode 时，可先用 `return await api("generate_image")` 查看签名。`await tools.generate_image(args)` 现在返回 `{ model, files, issues }`：脚本应读 `files[i].path`，不再解析返回文本。直接调用工具仍提供文字和图片预览。
 - JSON / RPC 客户端读取 `/imagine` 的 `image-gen-result` 回执：`code: "generated"` 表示成功，`"partial_success"` 同时返回已保存的 `files` 和失败项 `issues`。失败可按 `code` 和已知的数字 `status` 判断；回执不保存上游错误正文或图片下载 URL。
 
 <!-- ldk:flow-guide:start -->
@@ -119,6 +122,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 - **端口传必需数据，背景只供参考。** Action 可用 `flow_context_list` 找本次运行中已观察到的节点，`flow_context_read {"nodeId":"基线"}` 查它的输入输出预览、里程碑和工具调用状态，`flow_context_share {"note":"……"}` 留一条发现。只见当前运行，进行中不等于已完成；查阅时的来源节点和内容版本可在运行事件中核对。背景有容量限制，不自动共享私有思考、工具参数或返回全文；需要精确值或等待先后顺序，仍要连端口。不要把凭证写入端口或记要。
 - **工具跟随宿主，不再逐 Action 授权。** 普通 Pi/LDK、子会话和 MCP 工具走当前调用的 `executeTool`，保留参数校验、权限钩子和取消信号。工具太多时先用 `flow_tools` 查找，下一轮再用选中工具。`tools` 现在表示必需的工具名称，而非白名单：**升级前倚赖 `tools:["read"]` 或 `tools:[]` 来限制写入的模板，请先复核；需要硬性禁止写入时应限制宿主能力。** Flow 自身的运行控制不用于节点递归调度。
+- 参数名不受模型接口支持的 MCP 工具不能列为 Action 或角色的必需工具；需要时交回主会话通过 Code Mode 调用。
 - **顶层工具交接。** Pi 标为 `model-only` 的宿主工具不能嵌套执行：Flow 会向主模型返回 `hostRequests`。由主模型按原参数真正调用，再用 `flow_continue {"id":"运行ID","requestId":"请求ID"}` 接回；多个匹配结果须指定 `toolCallId`。不接受模型转述或伪造的工具结果，不要为补回执重复执行有副作用的工具。
 
 ### 预设 Action
@@ -220,6 +224,8 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 ### 模型能力评分
 
 `models.json` 的模型条目可加 `"capabilities":{"代码能力":92,"速度":75}`：维度自定、1–100 分；`modelOverrides` 按维度覆盖同名值。`agent_list` 列出能力评分及该模型在 Pi 中支持的 `thinkingLevel`。选档以交付质量优先，不假设每个模型都有 `high` 或 `off`。
+
+模型菜单用 `preset`、`hf cache` 等标签区分变体。按显示名选模时，同一提供商的同名模型优先选唯一最低 `rank`；排名相同或跨提供商重名时，请指定完整 `provider/model-id`。
 
 `agent_create` / `agent_update` 可指定角色档位。换模型时，旧档位不兼容才需同时换档，或传 `"default"` 清除覆盖。新角色不指定档位时走默认调用方式，不自动继承主会话档位。角色工具续轮沿用该轮档位，不影响主会话、其他角色、最终合成或 `maxTurns`。
 

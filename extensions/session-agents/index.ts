@@ -46,6 +46,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels, type Api, type AssistantMessage, type Message, type Model, type ModelThinkingLevel, type Tool, type ToolResultMessage, type Usage } from "@earendil-works/pi-ai";
 import { matchesKey, Text, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { childDeclarationError } from "../mcp-declaration.ts";
 import { headlessReceipt, onMode } from "../mode.ts";
 import { InsightStore, INSIGHT_KINDS, tokenize, type InsightKind, type InsightRecord } from "./insights.ts";
 
@@ -579,10 +580,17 @@ function displayModelKey(registry: Pick<ExtensionContext["modelRegistry"], "find
 	return model ? displayModelName(model) : key;
 }
 
+/** Catalog preference, not a capability score. Equal ranks retain registry order. */
+function compareModelRank(a: Model<Api>, b: Model<Api>): number {
+	return (a.rank ?? 0) - (b.rank ?? 0);
+}
+
 /** 模型卡片一行:provider/id + 关键元数据(模态/推理/窗口/价格)+ 能力评分。 */
 function formatModelCard(model: Model<Api>, capsMap: Map<string, Capabilities> = loadCapabilities()): string {
 	const bits: string[] = [];
 	if (model.name && model.name !== model.id) bits.push(model.name);
+	const label = model.label?.replace(/\s+/g, " ").trim();
+	if (label) bits.push(`[${label}]`);
 	const inputs = (model.input ?? []).join("+");
 	if (inputs) bits.push(inputs);
 	bits.push(`thinking: ${getSupportedThinkingLevels(model).join("/") || "(none)"}`);
@@ -598,7 +606,7 @@ function modelsMenuSection(ctx: {
 	modelRegistry: { getAvailable(): readonly Model<Api>[] };
 	model?: Model<Api>;
 }): string | undefined {
-	const models = ctx.modelRegistry.getAvailable();
+	const models = [...ctx.modelRegistry.getAvailable()].sort(compareModelRank);
 	if (models.length === 0) return undefined;
 	const sessionKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
 	const capsMap = loadCapabilities();
@@ -965,9 +973,16 @@ export default function (pi: ExtensionAPI) {
 			if (model) return { model };
 			return { error: `Model "${wanted}" not found. Use agent_list to see available "provider/model-id" values.` };
 		}
-		const matches = ctx.modelRegistry.getAvailable().filter((m) => m.id === wanted || m.name === wanted);
+		const available = ctx.modelRegistry.getAvailable();
+		const ids = available.filter((m) => m.id === wanted);
+		const matches = ids.length ? ids : available.filter((m) => m.name === wanted);
+		matches.sort(compareModelRank);
 		if (matches.length === 1) return { model: matches[0] };
 		if (matches.length > 1) {
+			// Only disambiguate equally named variants of the same provider. Never choose a provider by rank.
+			if (matches.every((m) => m.provider === matches[0].provider) && compareModelRank(matches[0], matches[1]) < 0) {
+				return { model: matches[0] };
+			}
 			return {
 				error: `Model "${wanted}" is ambiguous: ${matches.map((m) => `${m.provider}/${m.id}`).join(", ")}. Use "provider/model-id".`,
 			};
@@ -991,8 +1006,8 @@ export default function (pi: ExtensionAPI) {
 
 	function formatModelList(ctx: ExtensionContext): string[] {
 		const capsMap = loadCapabilities();
-		return ctx.modelRegistry
-			.getAvailable()
+		return [...ctx.modelRegistry.getAvailable()]
+			.sort(compareModelRank)
 			.slice(0, MAX_MODEL_LISTING)
 			.map((m) => formatModelCard(m, capsMap));
 	}
@@ -1001,15 +1016,19 @@ export default function (pi: ExtensionAPI) {
 		const callable = new Map(ctx.tools.map((tool) => [tool.name, tool]));
 		const missing = names.filter((name) => !callable.has(name));
 		if (missing.length > 0) {
+			const available = [...callable.values()].filter((tool) => !childDeclarationError(tool));
 			return {
 				tools: [],
-				error: `Unknown or non-callable tool(s): ${missing.join(", ")}. Callable tools: ${[...callable.keys()].join(", ")}`,
+				error: `Unknown or non-callable tool(s): ${missing.join(", ")}. Callable tools: ${available.map((tool) => tool.name).join(", ")}`,
 			};
 		}
 		const tools: Tool[] = [];
 		for (const name of names) {
 			const tool = callable.get(name);
-			if (tool) tools.push({ name: tool.name, description: tool.description, parameters: tool.parameters });
+			if (!tool) continue;
+			const error = childDeclarationError(tool);
+			if (error) return { tools: [], error };
+			tools.push({ name: tool.name, description: tool.description, parameters: tool.parameters });
 		}
 		return { tools };
 	}
@@ -1066,14 +1085,8 @@ export default function (pi: ExtensionAPI) {
 		const usage = emptyUsage();
 		// liveDetails:随执行推进刷新的 trace 快照,随 onUpdate 下发给阻塞式调用的渲染器。
 		const liveDetails = (): ToolDetails => ({ action: "run", traces: [{ ...agentTrace, steps: [...agentTrace.steps] }] });
-		const { tools: toolDefs, error: toolError } = resolveTools(ctx, opts.toolNames);
-		if (toolError) {
-			agentTrace.status = "error";
-			agentTrace.endedAt = Date.now();
-			pushStep(agentTrace, { kind: "error", turn: 0, text: toolError, timestamp: Date.now() });
-			return { text: "", usage, turns: 0, toolCalls: 0, stopReason: "error", errorMessage: toolError, trace: agentTrace };
-		}
-		const allowed = new Set(toolDefs.map((tool) => tool.name));
+		const allowed = new Set(opts.toolNames);
+		const fixedTools = opts.toolNames.some(name => name.startsWith('mcp__')) ? undefined : resolveTools(ctx, opts.toolNames);
 		const messages: Message[] = [{ role: "user", content: opts.instruction, timestamp: Date.now() }];
 		pushStep(agentTrace, { kind: "prompt", turn: 0, text: truncate(opts.instruction, TRACE_PROMPT_CHARS), timestamp: Date.now() });
 		let answer = "";
@@ -1083,6 +1096,13 @@ export default function (pi: ExtensionAPI) {
 		let toolCalls = 0;
 
 		for (let turn = 1; turn <= opts.maxTurns; turn++) {
+			// A server can replace its tools between two requests in the same worker round.
+			const { tools: toolDefs, error } = fixedTools ?? resolveTools(ctx, opts.toolNames);
+			if (error) {
+				stopReason = 'error'; errorMessage = error;
+				pushStep(agentTrace, { kind: 'error', turn: turns, text: error, timestamp: Date.now() });
+				break;
+			}
 			turns = turn;
 			let response: AssistantMessage;
 			try {
@@ -1148,8 +1168,11 @@ export default function (pi: ExtensionAPI) {
 					content: [{ type: "text", text: `[${label}] turn ${turn}/${opts.maxTurns} · ${call.name}` }],
 					details: liveDetails(),
 				});
+				// Don't use a formerly declarable MCP tool after the host withdrew or demoted it.
+				const callable = allowed.has(call.name) && (!call.name.startsWith('mcp__') ||
+					ctx.tools.some(tool => tool.name === call.name && !childDeclarationError(tool)));
 				let resultMessage: ToolResultMessage;
-				if (!allowed.has(call.name)) {
+				if (!callable) {
 					resultMessage = {
 						role: "toolResult",
 						toolCallId: call.id,
@@ -1837,16 +1860,18 @@ export default function (pi: ExtensionAPI) {
 				}
 				assignments.push({ agent, focus: assignment.focus?.trim() || undefined, lead: assignment.lead || undefined });
 			}
+			let synthesisModel: string | undefined;
 			if (params.synthesisModel !== undefined) {
 				const resolved = resolveModel(ctx, params.synthesisModel);
 				if (!resolved.model) return fail(resolved.error ?? "model resolution failed", { action: "subsession_create" });
+				if (params.synthesisModel.trim()) synthesisModel = `${resolved.model.provider}/${resolved.model.id}`;
 			}
 			const now = Date.now();
 			const sub: SubSessionState = {
 				name,
 				title: params.title?.trim() || oneLine(params.task, 80),
 				task: params.task,
-				synthesisModel: params.synthesisModel?.trim() || undefined,
+				synthesisModel,
 				context: params.context?.trim() ? [params.context.trim()] : [],
 				desk: emptyDesk(),
 				assignments,

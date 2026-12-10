@@ -97,7 +97,7 @@
  *   - `callProxy: true` — register `mcp_call__<server>`, a stand-in that waits for the connection and
  *     then runs the real tool (for servers that connect slowly and whose tools are needed immediately).
  *   - `usageGuide: true` — add the server to the `mcp_usage` system prompt section (its declared
- *     tool descriptions and inputSchemas), for models that ignore late-declared tools.
+ *     tool descriptions and inputSchemas, or an api() lookup when codemode offers it).
  *   - `queryGuard: true` — block a call that pastes the user's request text into a query parameter
  *     (see “Query hygiene” below) instead of running a search on the raw sentence.
  *
@@ -122,6 +122,7 @@
  * Loaded automatically from .pi/extensions/. After editing, run /reload in pi.
  */
 
+import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import type {
 	AgentToolResult,
 	ExtensionAPI,
@@ -131,6 +132,7 @@ import type {
 	McpServerConfig,
 	ToolDefinition,
 	ToolExposure,
+	ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { headlessReceipt } from './mode.ts';
@@ -1276,12 +1278,27 @@ interface AdapterState {
 	guardSeen: Set<string>;
 }
 
+// Once Pi knows a server, its live registry wins over stale disk entries. Pi keeps
+// withdrawn definitions as hidden. Our own cache stores sanitized names and cannot
+// reliably reapply name-based hiding before the server connects.
+function serverTools(server: string, config: McpServerConfig, registry: ToolInfo[], legacy?: CachedTool[], own?: CachedTool[]) {
+	const namespaces = namespaceNames(server);
+	const registered = registry.filter(t => t.namespace && namespaces.includes(t.namespace.name) && !t.name.startsWith('mcp_call__'));
+	const live = registered.filter(t => t.exposure !== 'hidden' && effectiveToolExposure(config, rawToolName(t)) !== 'hidden');
+	const hasHiddenOverrides = Object.values(config.toolExposure ?? {}).includes('hidden');
+	const known = registered.length
+		? live.map(t => ({ name: rawToolName(t), description: t.description, inputSchema: t.parameters }))
+		: mergeCachedTools(legacy, hasHiddenOverrides ? undefined : own).filter(t => effectiveToolExposure(config, t.name) !== 'hidden');
+	return { live, known };
+}
+
 /**
  * Register one call proxy per configured server (or refresh it), and withdraw the proxies of
  * servers that disappeared. Proxies carry no connections, so they are fine at session start.
  */
 function registerProxies(pi: ExtensionAPI, state: AdapterState, loaded: AdapterLoadResult): void {
 	const candidates = loaded.entries.filter(e => e.config && e.flags.callProxy && !e.shadowed);
+	const registry = candidates.length ? pi.getAllTools() : [];
 	const legacy = candidates.length ? loadToolCache() : new Map<string,CachedTool[]>();
 	const own = candidates.length ? loadOwnToolCache() : new Map<string,CachedTool[]>();
 	const wanted = new Set<string>();
@@ -1289,16 +1306,7 @@ function registerProxies(pi: ExtensionAPI, state: AdapterState, loaded: AdapterL
 		const config = entry.config;
 		if (!config || config.enabled === false || (config.exposure ?? "codemode") === "hidden") continue;
 		wanted.add(entry.name);
-		const namespaces = namespaceNames(entry.name);
-		const liveTools = pi
-			.getAllTools()
-			.filter((tool) => tool.namespace?.name !== undefined && namespaces.includes(tool.namespace.name) && !tool.name.startsWith("mcp_call__"))
-			.map((tool) => ({
-				name: rawToolName(tool),
-				description: tool.description,
-				inputSchema: tool.parameters,
-			}));
-		const cachedTools = mergeCachedTools(legacy.get(entry.name), own.get(entry.name), liveTools).filter(t => effectiveToolExposure(config,t.name) !== 'hidden');
+		const { known: cachedTools } = serverTools(entry.name, config, registry, legacy.get(entry.name), own.get(entry.name));
 		const key = JSON.stringify([config, cachedTools, loaded.readyTimeout, loaded.retries, loaded.retryDelay]);
 		if (state.proxyKeys.get(entry.name) === key) continue;
 		state.proxyKeys.set(entry.name, key);
@@ -1439,38 +1447,40 @@ function describe(
 	return lines;
 }
 
-/**
- * The `mcp_usage` system prompt section: which MCP servers this session offers and the usage the
- * servers declare themselves. pi only shows these tools as late `toolsAdded` deltas (they are not
- * in the tool list the model plans with), so without this guide the model plans without them.
- * Everything below is rendered verbatim from protocol data: tool descriptions and inputSchemas
- * (`tools/list`) and server instructions (`initialize`), merged from the live tools and the tool
- * cache this extension filled from earlier live lists. Section content is diffed by pi, so a
- * stable guide costs one message.
- */
-export function buildMcpUsageGuide(report: AdapterLoadResult, pi?: ExtensionAPI): string[] {
-	const candidates = report.entries.filter(e => e.flags.usageGuide && !e.shadowed && e.config && e.config.enabled !== false);
+// api() is a sandbox global, not an ExtensionAPI method. Identify the bundled
+// implementation by its public origin; an inline/custom one must advertise the lookup.
+const [piMajor, piMinor] = PI_VERSION.split('.').map(Number);
+function offersApiLookup(tool: ToolInfo | undefined): boolean {
+	if (!tool?.reachesTools) return false;
+	return tool.sourceInfo?.path === 'builtin:codemode'
+		? piMajor > 1 || (piMajor === 1 && piMinor >= 9)
+		: /\bawait\s+api\s*\(/.test(tool.description);
+}
+
+export function buildMcpUsageGuide(report: AdapterLoadResult, pi?: ExtensionAPI, codemodeVisible = true): string[] {
+	const candidates = report.entries.filter(e => e.flags.usageGuide && !e.shadowed && e.config && e.config.enabled !== false && e.config.exposure !== "hidden");
 	if (!candidates.length) return [];
+	const allTools = pi?.getAllTools() ?? [];
+	const codemode = allTools.find(tool => tool.name === "codemode");
+	if (codemodeVisible && offersApiLookup(codemode) && pi?.getActiveTools().includes('codemode')) {
+		return [
+			"Look up these MCP servers' current tools and signatures in a codemode script before use:",
+			...candidates.map(entry => {
+				const proxyName = proxyToolName(entry.name);
+				const proxy = entry.flags.callProxy && allTools.some(t => t.name === proxyName && t.exposure !== 'hidden')
+					? ` (or use ${proxyName} with tool="__list__")` : '';
+				return `- \`return await api("mcp__${entry.name}")\`${proxy}`;
+			}),
+		];
+	}
 	const lines: string[] = [];
 	const legacy = loadToolCache();
 	const own = loadOwnToolCache();
 	for (const entry of candidates) {
 		const config = entry.config;
 		if (!config || config.enabled === false || (config.exposure ?? "codemode") === "hidden") continue;
-		const namespaces = namespaceNames(entry.name);
 		const proxy = proxyToolName(entry.name);
-		const live = (pi?.getAllTools() ?? []).filter(
-			(tool) =>
-				tool.namespace?.name !== undefined &&
-				namespaces.includes(tool.namespace.name) &&
-				!tool.name.startsWith("mcp_call__"),
-		);
-		const liveTools = live.map((tool) => ({
-			name: rawToolName(tool),
-			description: tool.description,
-			inputSchema: tool.parameters,
-		}));
-		const cached = mergeCachedTools(legacy.get(entry.name), own.get(entry.name), liveTools).filter(t => effectiveToolExposure(config,t.name) !== 'hidden');
+		const { live, known: cached } = serverTools(entry.name, config, allTools, legacy.get(entry.name), own.get(entry.name));
 		// Protocol-declared server-level text: namespace description and instructions (initialize).
 		const namespaceInfo = live.find((tool) => tool.namespace?.name !== undefined)?.namespace;
 		const summary = namespaceInfo?.description ?? config.description ?? "";
@@ -1532,16 +1542,13 @@ export default function mcpAdapterExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	// The system prompt's tool list does not show MCP tools (they are declared separately and often
-	// only once their server connects), so without a guide the model plans without them and guesses
-	// how they work. Inject a `mcp_usage` section and two guidelines before every prompt; pi diffs
-	// sections, so a stable guide is recorded once and stays cached.
+	// Pi diffs the opt-in compatibility section at each prompt boundary.
 	pi.on("before_agent_start", (event) => {
 		state.lastPrompt = event.messageType === "user" ? event.prompt.trim() : "";
 		state.guardSeen.clear();
-		const guide = buildMcpUsageGuide(state.report, pi);
-		if (guide.length === 0) return;
 		const options = event.systemPromptOptions;
+		const guide = buildMcpUsageGuide(state.report, pi, options.selectedTools?.includes('codemode') && !options.hiddenTools?.includes('codemode'));
+		if (guide.length === 0) return;
 		options.sections.mcp_usage = guide.join("\n");
 		options.promptGuidelines.push(
 			`When a task matches an MCP server's capability (see the mcp_usage section), call its tools proactively — do not assume they are missing or default to bash/read workarounds.`,
