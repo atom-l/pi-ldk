@@ -46,6 +46,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels, type Api, type AssistantMessage, type Message, type Model, type ModelThinkingLevel, type Tool, type ToolResultMessage, type Usage } from "@earendil-works/pi-ai";
 import { matchesKey, Text, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { withModelIdentity } from "../model-identity.ts";
 import { childDeclarationError } from "../mcp-declaration.ts";
 import { headlessReceipt, onMode } from "../mode.ts";
 import { InsightStore, INSIGHT_KINDS, tokenize, type InsightKind, type InsightRecord } from "./insights.ts";
@@ -1430,7 +1431,7 @@ export default function (pi: ExtensionAPI) {
 				try {
 					const target = resolveRoleModel(ctx, role.config.model, role.config.thinkingLevel, true);
 					if ("error" in target) throw new Error(target.error);
-					const systemPrompt = buildTurnPrompt(role, sub0, assignment);
+					const systemPrompt = withModelIdentity(buildTurnPrompt(role, sub0, assignment), target.model);
 					const turn = await runTurn(
 						{
 							...target,
@@ -2158,7 +2159,7 @@ export default function (pi: ExtensionAPI) {
 					const response = await ctx.modelRegistry.complete(
 						model,
 						{
-							systemPrompt: prompt,
+							systemPrompt: withModelIdentity(prompt, model),
 							messages: [{ role: "user", content: "请综合以上子会话的产出,严格按照规定的格式输出。", timestamp: Date.now() }],
 						},
 						{ signal },

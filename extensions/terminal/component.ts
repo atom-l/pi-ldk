@@ -202,12 +202,17 @@ export class TerminalComponent implements Component, Focusable {
 	/** 上一次多候选补全的位置;仅连续 Tab 复用,任何编辑 / 移动都会清空。 */
 	private completion: CompletionState | null = null;
 
-	constructor(
-		private session: ShellSession,
-		private theme: Theme,
-		private tui: TUI,
-		private done: (action: TerminalAction) => void,
-	) {}
+	private readonly session: ShellSession;
+	private readonly theme: Theme;
+	private readonly tui: TUI;
+	private readonly done: (action: TerminalAction) => void;
+
+	constructor(session: ShellSession, theme: Theme, tui: TUI, done: (action: TerminalAction) => void) {
+		this.session = session;
+		this.theme = theme;
+		this.tui = tui;
+		this.done = done;
+	}
 
 	// -- 渲染 ---------------------------------------------------------------
 

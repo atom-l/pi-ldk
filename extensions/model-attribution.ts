@@ -2,7 +2,7 @@
  * model-attribution — per-turn model attribution in the LLM context.
  *
  * pi keeps one shared conversation when you switch models mid-session (`/model`),
- * but the context sent to the model carries no record of which model produced each
+ * but its system prompt model section does not label the author of each
  * earlier response. This extension annotates the request context so the active
  * model can perceive the switch — and, crucially, does not mistake earlier turns
  * for its own:
@@ -26,7 +26,7 @@
  *   - echoed tags are stripped from finalized assistant messages (message_end) so
  *     imitation never pollutes the session transcript.
  *
- * The transformation is request-local (the `context` event runs before each LLM
+ * The transformation is request-local (`context_with_system` runs before each LLM
  * call on a clone of the transcript): session files, the TUI transcript, exports,
  * and token accounting keep the original messages. Existing content blocks are
  * never modified — the tag is a new text block, so provider signatures
@@ -220,7 +220,8 @@ export function annotateContext(messages: MessageLike[], currentModel?: string):
       ),
   );
   if (anyAnnotated && !seen.has(NOTE_CUSTOM_TYPE)) {
-    out.unshift(buildNote(timestamp));
+    // Providers read the initial prompt and tool declarations at index 0.
+    out.splice(first?.role === "system" ? 1 : 0, 0, buildNote(timestamp));
   }
   if (hasForeignModel && currentModel && !seen.has(REMINDER_CUSTOM_TYPE)) {
     out.push(buildReminder(currentModel, timestamp));
@@ -261,6 +262,15 @@ export function applySystemPolicy(messages: MessageLike[]): MessageLike[] {
         : "";
   if (text.includes(POLICY_TAG)) return messages;
   const policy = buildSystemPolicy();
+  // Pi renders content BEFORE sections. Append a distinct section rather than
+  // prepending the policy to the host preamble or flattening patchable sections.
+  if (head.sections && typeof head.sections === "object") {
+    const sections = head.sections as Record<string, string | null>;
+    if (Object.values(sections).some((value) => value?.includes(POLICY_TAG))) return messages;
+    let key = "ldk_model_attribution_policy";
+    while (Object.hasOwn(sections, key)) key += "_";
+    return [{ ...head, sections: { ...sections, [key]: policy.trimStart() } }, ...messages.slice(1)];
+  }
   const newHead =
     typeof content === "string"
       ? { ...head, content: content + policy }
@@ -295,14 +305,13 @@ export function stripEchoedAttributionTag(message: MessageLike): MessageLike {
 }
 
 export default function modelAttributionExtension(pi: ExtensionAPI): void {
-  pi.on("context", (event, ctx) => {
+  // Rewriting assistant messages in `context` would fold all prompt/tool patches
+  // into the head. Here the full timeline is available to preserve in place.
+  pi.on("context_with_system", (event, ctx) => {
     const model = ctx.model;
     const currentModel = model ? `${model.provider}/${model.id}` : undefined;
     const messages = annotateContext(event.messages as unknown as MessageLike[], currentModel);
-    return { messages: messages as unknown as typeof event.messages };
-  });
-  pi.on("context_with_system", (event) => {
-    return { messages: applySystemPolicy(event.messages as unknown as MessageLike[]) as unknown as typeof event.messages };
+    return { messages: applySystemPolicy(messages) as unknown as typeof event.messages };
   });
   pi.on("message_end", (event) => {
     const message = event.message;

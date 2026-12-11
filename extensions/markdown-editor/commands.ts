@@ -32,6 +32,7 @@ const BUILTINS_WITHOUT_ARGUMENTS = new Set([
 	"reload",
 	"debug",
 	"arminsayshi",
+	"radius",
 	"dementedelves",
 	"resume",
 	"quit",

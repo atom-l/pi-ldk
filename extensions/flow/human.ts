@@ -82,7 +82,11 @@ const dismissed = () =>
  * Runner owns gate identities: abort this request on cancellation, branch reset
  * or resolution via another route. Never translate a dismissal into a route. */
 export class FlowHumanUI {
-	constructor(private readonly autocomplete?: FileAutocompleteSource) {}
+	private readonly autocomplete?: FileAutocompleteSource;
+
+	constructor(autocomplete?: FileAutocompleteSource) {
+		this.autocomplete = autocomplete;
+	}
 
 	private busy = false;
 	private waiting = new Set<() => void>();
