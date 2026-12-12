@@ -57,9 +57,8 @@
  * Project entries replace global entries with the same name, and a server of the
  * same name in `mcp.json` takes precedence over both (see `/mcp`).
  *
- * Startup behavior: pi makes the first prompt wait for the MCP startup connections (at most 10
- * seconds), which delays the first message when a server connects slowly. The top-level
- * `startupWait` key controls this:
+ * Startup behavior: Pi waits up to 10 seconds for direct tools at the first prompt.
+ * Code Mode waits for individual indirect namespaces on demand. Registration timing:
  *
  *   { "startupWait": false, "mcpServers": { ... } }
  *
@@ -67,8 +66,7 @@
  *   - `false`: the servers register when the first turn starts (so the first message is recorded
  *     and displayed without waiting) and connect in the background. Their tools become available
  *     as soon as they connect; an explicitly enabled call proxy can wait for them.
- *   - `true`: the servers join pi's startup connections, so the first prompt waits for them
- *     (shorter when they connect quickly) and can use their tools right away.
+ *   - `true`: register at session start, as for the default.
  *
  * Call-time waiting: while a server is still connecting, its tools can already be called through
  * the `mcp_call__<server>` call proxy this extension registers for it. The proxy lists the tools
@@ -136,6 +134,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { headlessReceipt } from './mode.ts';
+import { waitForTools } from './pending-tools.ts';
+import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
@@ -523,7 +523,7 @@ function toToolExposure(exposure: McpExposure): ToolExposure {
 
 export interface ProxyOptions {
 	/** Invalidated on reload, removal, or native takeover while a proxy is waiting. */
-	isCurrent?: () => boolean;
+	invalidated?: AbortSignal;
 	server: string;
 	config: McpServerConfig;
 	cachedTools: CachedTool[];
@@ -653,6 +653,8 @@ export function createProxyDefinition(options: ProxyOptions): ToolDefinition {
 	const { server, config, cachedTools, readyTimeout, retries, retryDelay, pi } = options;
 	const name = proxyToolName(server);
 	const namespaces = namespaceNames(server);
+	const indirect = [config.exposure ?? 'codemode', ...Object.values(config.toolExposure ?? {})]
+		.some(exposure => exposure === 'codemode' || exposure === 'deferred');
 	const listed = cachedTools
 		.map((tool) => {
 			const params = summarizeParameters(tool.inputSchema);
@@ -690,7 +692,9 @@ export function createProxyDefinition(options: ProxyOptions): ToolDefinition {
 		],
 		parameters,
 		exposure: toToolExposure(config.exposure ?? "codemode"),
-		namespace: { name: namespaces[0] ?? `mcp__${server}`, description: `Tools of the MCP server "${server}".` },
+		// A proxy is not a native tool. Sharing Pi's namespace masks its connecting
+		// state, aliases and server instructions in Code Mode's discovery catalog.
+		namespace: { name: 'mcp_call', description: 'Compatibility proxies for MCP servers.' },
 		async execute(
 			_toolCallId: string,
 			params: { tool?: string; arguments?: Record<string, unknown> },
@@ -698,11 +702,12 @@ export function createProxyDefinition(options: ProxyOptions): ToolDefinition {
 			_onUpdate: unknown,
 			ctx: ExtensionToolContext,
 		): Promise<AgentToolResult> {
-			const assertActive = () => {
-				signal?.throwIfAborted();
-				if (options.isCurrent && !options.isCurrent()) throw new Error(`MCP proxy for ${server} changed or was disabled; start a new call.`);
-			};
-			assertActive();
+			const active = options.invalidated && signal ? AbortSignal.any([signal, options.invalidated]) : options.invalidated ?? signal;
+			const pause = (ms: number) => delay(ms, undefined, { signal: active }).catch(error => {
+				active?.throwIfAborted(); // Preserve the reason for a revoked proxy.
+				throw error;
+			});
+			active?.throwIfAborted();
 			const tool = typeof params?.tool === "string" ? params.tool.trim() : "";
 			const wantsList = !tool || tool === "__list__";
 			const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
@@ -711,18 +716,13 @@ export function createProxyDefinition(options: ProxyOptions): ToolDefinition {
 			const rawName = rawToolName;
 			const deadline = Date.now() + readyTimeout * 1000;
 			let target: string | undefined;
+			let failed = false;
 			for (;;) {
-				assertActive();
-				// The proxy shares the server's namespace, so it must not count as a server tool.
-				const inNamespace = pi
-					.getAllTools()
-					.filter(
-						(entry) =>
-							entry.namespace?.name !== undefined &&
-							namespaces.includes(entry.namespace.name) &&
-							entry.name !== name && entry.exposure !== 'hidden' && effectiveToolExposure(config,rawName(entry)) !== 'hidden' &&
-							!entry.name.startsWith("mcp_call__"),
-					);
+				active?.throwIfAborted();
+				// The registry supplies metadata, but only the caller's live tools are callable.
+				const callable = new Set(ctx.tools.map(t => t.name));
+				const registered = pi.getAllTools().filter(t => t.namespace && namespaces.includes(t.namespace.name) && !t.name.startsWith('mcp_call__'));
+				const inNamespace = registered.filter(t => callable.has(t.name) && t.exposure !== 'hidden' && effectiveToolExposure(config, rawName(t)) !== 'hidden');
 				target = candidates.find((candidate) => inNamespace.some((entry) => entry.name === candidate));
 				if (target === undefined) {
 					// A hash-shortened registered name does not round-trip through mcpToolNames:
@@ -762,16 +762,26 @@ export function createProxyDefinition(options: ProxyOptions): ToolDefinition {
 							`Help the user troubleshoot and fix it: check the tool name against the list above and correct the call or the server configuration.`,
 					);
 				}
-				if (signal?.aborted) throw new Error(`Stopped waiting for MCP server "${server}".`);
-				if (Date.now() >= deadline) {
-					const endpoint = "url" in config ? config.url : [config.command, ...(config.args ?? [])].join(" ");
-					throw new Error(
-						`MCP call not made: server "${server}" is still connecting after ${readyTimeout}s, so "${tool || "__list__"}" was not executed (nothing ran; calling again is safe).\n` +
-							`Error class: timeout.\n` +
-							`Help the user troubleshoot and fix it: check that ${endpoint} is reachable and the credentials are valid (/mcp shows the connection state), raise "readyTimeout" in .pi/mcp-adapter.json if the server is only slow, and for loopback servers make sure NO_PROXY covers their address (name-based "localhost" is safer than an IP in a CIDR range).`,
-					);
+				const remaining = deadline - Date.now();
+				const pending = pi.getPendingNamespaces?.().find(p => namespaces.includes(p.namespace.name));
+				if (!pending && (registered.length || (indirect && pi.getPendingNamespaces))) {
+					// A settled indirect namespace may have failed, be disabled or simply be empty.
+					// Pi exposes no connection diagnostics here. Never infer success from absence.
+					if (failed) throw new Error(`MCP server "${server}" failed to connect. Check /mcp. Nothing ran.`);
+					const text = `MCP server "${server}" has no callable tools. Check /mcp. Nothing ran.`;
+					if (wantsList) return { content: [{ type: 'text', text }], details: { server, listed: true } };
+					throw new Error(text);
 				}
-				await new Promise((resolve) => setTimeout(resolve, 250));
+				if (remaining <= 0) throw new Error(`MCP call not made: server "${server}" not ready after ${readyTimeout}s. Error class: timeout. Check /mcp or raise readyTimeout. Nothing ran.`);
+				if (pending) {
+					const status = await waitForTools(pi, [pending], active, remaining);
+					active?.throwIfAborted();
+					if (status === 'cancelled') throw new Error(`Stopped waiting for MCP server "${server}".`);
+					failed = status === 'failed'; // A replacement may already have registered tools.
+				} else {
+					// Direct-only servers and older hosts do not publish a pending namespace.
+					await pause(Math.min(250, remaining));
+				}
 			}
 			// Retry transient failures with backoff. A success returns the real tool's result as-is,
 			// so the model continues its unfinished reasoning; failures become structured errors the
@@ -781,11 +791,18 @@ export function createProxyDefinition(options: ProxyOptions): ToolDefinition {
 			const readOnly = hints?.readOnlyHint === true && hints.destructiveHint !== true;
 			const maxAttempts = readOnly ? 1 + Math.max(0, retries) : 1;
 			for (let attempt = 1; ; attempt++) {
-				assertActive();
+				active?.throwIfAborted();
+				if (attempt > 1) {
+					const live = pi.getAllTools().find(t => t.name === target);
+					if (!live?.namespace || !namespaces.includes(live.namespace.name) || !ctx.tools.some(t => t.name === target) ||
+						live.annotations?.readOnlyHint !== true || live.annotations.destructiveHint === true) {
+						throw new Error(`MCP tool "${target}" changed or is unavailable. Not retrying.`);
+					}
+				}
 				let result: AgentToolResult | undefined;
 				let errorText = "";
 				try {
-					const outcome = await ctx.executeTool(target as string, args, { signal });
+					const outcome = await ctx.executeTool(target as string, args, { signal: active });
 					if (outcome.isError) errorText = errorTextOf(outcome) || "unknown error";
 					else result = (outcome.result as AgentToolResult | undefined) ?? { content: [], details: {} };
 				} catch (error) {
@@ -819,25 +836,7 @@ export function createProxyDefinition(options: ProxyOptions): ToolDefinition {
 				}
 				// Exponential backoff between attempts, capped at 30 seconds.
 				const waitMs = Math.min(retryDelay * 1000 * 2 ** (attempt - 1), 30_000);
-				await new Promise<void>((resolve, reject) => {
-					const stop = () => reject(new Error(`Stopped waiting for MCP server "${server}".`));
-					// Pre-check: an already-aborted signal never fires a fresh 'abort' event, so without
-					// this the wait would sleep out the full backoff after the caller gave up.
-					if (signal?.aborted) {
-						stop();
-						return;
-					}
-					let timer: ReturnType<typeof setTimeout>;
-					const onAbort = () => {
-						clearTimeout(timer);
-						stop();
-					};
-					timer = setTimeout(() => {
-						signal?.removeEventListener("abort", onAbort);
-						resolve();
-					}, waitMs);
-					signal?.addEventListener("abort", onAbort, { once: true });
-				});
+				await pause(waitMs);
 			}
 		},
 	};
@@ -1261,6 +1260,8 @@ function mcpJsonNames(cwd: string, projectTrusted: boolean): Set<string> {
 
 // -------------------------------------------------------------------- runtime
 
+type ProxyRegistration = { definition: ToolDefinition; key: string; revoke: () => void };
+
 interface AdapterState {
 	/** name → serialized config of the servers this extension currently registers. */
 	registered: Map<string, string>;
@@ -1269,9 +1270,7 @@ interface AdapterState {
 	/** Whether the servers were registered. With `startupWait: false` this waits for the first prompt. */
 	activated: boolean;
 	/** Call proxies this extension registered, by server name. */
-	proxyDefinitions: Map<string, ToolDefinition>;
-	/** Config+tool fingerprint per server name, so unchanged proxies are not re-registered. */
-	proxyKeys: Map<string, string>;
+	proxies: Map<string, ProxyRegistration>;
 	/** The latest user prompt, used by the query guard to spot a verbatim paste. */
 	lastPrompt: string;
 	/** Calls the query guard already bounced once; an identical retry is then allowed. */
@@ -1308,10 +1307,12 @@ function registerProxies(pi: ExtensionAPI, state: AdapterState, loaded: AdapterL
 		wanted.add(entry.name);
 		const { known: cachedTools } = serverTools(entry.name, config, registry, legacy.get(entry.name), own.get(entry.name));
 		const key = JSON.stringify([config, cachedTools, loaded.readyTimeout, loaded.retries, loaded.retryDelay]);
-		if (state.proxyKeys.get(entry.name) === key) continue;
-		state.proxyKeys.set(entry.name, key);
-		const definition: ToolDefinition = createProxyDefinition({
-			isCurrent: () => state.proxyDefinitions.get(entry.name) === definition,
+		const previous = state.proxies.get(entry.name);
+		if (previous?.key === key) continue;
+		const controller = new AbortController();
+		const revoke = () => controller.abort(new Error(`MCP proxy for ${entry.name} changed or was disabled; start a new call.`));
+		const definition = createProxyDefinition({
+			invalidated: controller.signal,
 			server: entry.name,
 			config,
 			cachedTools,
@@ -1320,15 +1321,16 @@ function registerProxies(pi: ExtensionAPI, state: AdapterState, loaded: AdapterL
 			retryDelay: loaded.retryDelay,
 			pi,
 		});
-		state.proxyDefinitions.set(entry.name, definition);
 		pi.registerTool(definition);
+		previous?.revoke();
+		state.proxies.set(entry.name, { definition, key, revoke });
 	}
 	// Withdraw the proxies of removed servers the way pi withdraws tools: re-register as hidden.
-	for (const [server, definition] of [...state.proxyDefinitions]) {
+	for (const [server, { definition, revoke }] of state.proxies) {
 		if (wanted.has(server)) continue;
 		pi.registerTool({ ...definition, exposure: "hidden" });
-		state.proxyDefinitions.delete(server);
-		state.proxyKeys.delete(server);
+		revoke();
+		state.proxies.delete(server);
 	}
 }
 
@@ -1388,7 +1390,7 @@ function describe(
 	overridden: Set<string>,
 	registered: Set<string>,
 	tools: Map<string, string[]>,
-	proxies: Map<string, ToolDefinition>,
+	proxies: Map<string, ProxyRegistration>,
 ): string[] {
 	const lines: string[] = [];
 	const shown = report.entries.length;
@@ -1422,7 +1424,7 @@ function describe(
 		if (flags.length) lines.push(`  compat: ${flags.join(', ')}${entry.shadowed ? ' (inactive: native override)' : ''}`);
 		lines.push(`  ${exposure}${config?.enabled === false ? "  (disabled)" : ""}${registered.has(entry.name) ? "" : "  (not registered)"}`);
 		lines.push(`  ${toolLine}`);
-		const proxy = proxies.get(entry.name);
+		const proxy = proxies.get(entry.name)?.definition;
 		if (proxy) {
 			lines.push(`  call proxy: ${proxy.name} — a call waits for the connection, then runs the real tool`);
 		}
@@ -1515,8 +1517,7 @@ export default function mcpAdapterExtension(pi: ExtensionAPI) {
 		registered: new Map(),
 		report: { entries: [], errors: [], startupWait: false, startupWaitSource: "default", readyTimeout: READY_TIMEOUT_DEFAULT, retries: RETRIES_DEFAULT, retryDelay: RETRY_DELAY_DEFAULT },
 		activated: false,
-		proxyDefinitions: new Map(),
-		proxyKeys: new Map(),
+		proxies: new Map(),
 		lastPrompt: "",
 		guardSeen: new Set(),
 	};
@@ -1641,7 +1642,7 @@ export default function mcpAdapterExtension(pi: ExtensionAPI) {
 				}
 			}
 			if (ctx.mode === 'tui') {
-				await ctx.ui.select('mcp-adapter', describe(state.report, ctx.cwd, overridden, registered, tools, state.proxyDefinitions));
+				await ctx.ui.select('mcp-adapter', describe(state.report, ctx.cwd, overridden, registered, tools, state.proxies));
 			} else {
 				// Receipts may be persisted. Never copy raw config, connection details or parser errors into them.
 				const servers = state.report.entries.map(e => ({ name: e.name, scope: e.scope, valid: !e.error,

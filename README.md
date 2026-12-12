@@ -9,7 +9,7 @@ pi install git:github.com/atom-l/pi-ldk        # 安装；加 @<tag 或提交> �
 pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 settings
 ```
 
-当前支持基准为 **Pi 1.9.1**。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
+当前支持基准为 **Pi 1.10.0**。扩展以 Pi 进程的系统权限运行，可访问文件、凭证和会话历史；安装前请审阅来源。
 
 ### 只加载部分扩展
 
@@ -59,7 +59,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 {"mcpServers":{"docs":{"url":"https://example.com/mcp","compat":{"callProxy":true}}}}
 ```
 
-已启用 Code Mode 时，用 `return await api("mcp__docs")` 查看 `docs` 服务的工具签名。含 `$vectorSearch` 等无法直接声明给模型的参数时，通过脚本调用，保留原参数名。
+已启用 Code Mode 时，用 `return await api("mcp__docs")` 查看 `docs` 服务的工具签名。服务显示 `connecting` 时可直接按名称查询或调用，不必等其他服务就绪。启用兼容代理后，用 `return await api("mcp_call")` 单独查看代理。含 `$vectorSearch` 等无法直接声明给模型的参数时，通过脚本调用，保留原参数名。
 
 代理默认不重试；显式 `retries` 也只对服务端声明只读且非破坏性的工具生效。改适配器配置用 `/mcp-adapter reload`；改原生配置用 `/reload`。
 
@@ -227,7 +227,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 模型菜单用 `preset`、`hf cache` 等标签区分变体。按显示名选模时，同一提供商的同名模型优先选唯一最低 `rank`；排名相同或跨提供商重名时，请指定完整 `provider/model-id`。
 
-`agent_create` / `agent_update` 可指定角色档位。换模型时，旧档位不兼容才需同时换档，或传 `"default"` 清除覆盖。新角色不指定档位时走默认调用方式，不自动继承主会话档位。角色工具续轮沿用该轮档位，不影响主会话、其他角色、最终合成或 `maxTurns`。
+`agent_create` / `agent_update` 可指定角色档位。llama.cpp 模型的可用档位以目录刷新后的 `agent_list` 为准。换模型时，旧档位不兼容才需同时换档，或传 `"default"` 清除覆盖。新角色不指定档位时走默认调用方式，不自动继承主会话档位。角色工具续轮沿用该轮档位，不影响主会话、其他角色、最终合成或 `maxTurns`。
 
 ### 生命周期与持久化
 

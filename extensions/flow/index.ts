@@ -119,6 +119,7 @@ export default function flowExtension(pi: ExtensionAPI) {
 	];
 	const cancelRun = (ctx: ExtensionContext, id: string) => states.owns(ctx, id) ? states.cancel(ctx, id) : runs.cancel(id);
 	let pinnedRoot: string | undefined;
+	let sessionCwd: string | undefined;
 	let epoch = 0;
 	let scope = new AbortController();
 	function invalidateScope() {
@@ -128,12 +129,16 @@ export default function flowExtension(pi: ExtensionAPI) {
 	}
 	// A directory created during a run by another tool does not silently move the editor.
 	const storage = (ctx: ExtensionContext) => (pinnedRoot ??= rootFor(ctx));
-	pi.on('session_start', () => {
+	pi.on('session_start', (_event, ctx) => {
 		invalidateScope();
 		pinnedRoot = undefined;
+		sessionCwd = ctx.cwd;
 	});
 	pi.on('session_tree', invalidateScope);
-	pi.on('session_shutdown', invalidateScope);
+	pi.on('session_shutdown', () => {
+		invalidateScope();
+		pinnedRoot = sessionCwd = undefined;
+	});
 	function show(ctx: ExtensionContext, value: unknown) {
 		if (ctx.mode === 'tui') ctx.ui.notify(format(value), 'info');
 		else headlessReceipt(pi, ctx, 'flow-command-result', { result: value });
@@ -235,7 +240,17 @@ export default function flowExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: 'flow_run',
 		label: 'Flow: run',
-		reachesTools: () => 'all',
+		// Only legacy workers consume the host tool catalog. This is a scheduling hint:
+		// never pin storage or reuse a definition read before the actual tool call.
+		reachesTools: ({ name }) => {
+			if (typeof name !== 'string' || !sessionCwd) return 'all';
+			try {
+				const root = pinnedRoot ?? rootFor({ cwd: sessionCwd });
+				return isStateDefinition(readDef(root, 'flow', name)) ? [] : 'all';
+			} catch {
+				return 'all'; // execute reports the authoritative error
+			}
+		},
 		renderCall: toolHeading('运行流程'),
 		renderResult: renderRun,
 		exposure: 'model-only',

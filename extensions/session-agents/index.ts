@@ -46,8 +46,9 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels, type Api, type AssistantMessage, type Message, type Model, type ModelThinkingLevel, type Tool, type ToolResultMessage, type Usage } from "@earendil-works/pi-ai";
 import { matchesKey, Text, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { withModelIdentity } from "../model-identity.ts";
+import { currentSessionModel, withModelIdentity } from "../model-identity.ts";
 import { childDeclarationError } from "../mcp-declaration.ts";
+import { pendingForTools, waitForTools } from "../pending-tools.ts";
 import { headlessReceipt, onMode } from "../mode.ts";
 import { InsightStore, INSIGHT_KINDS, tokenize, type InsightKind, type InsightRecord } from "./insights.ts";
 
@@ -787,7 +788,10 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	let branch = new AbortController();
 	function rebuildFromSession(ctx: ExtensionContext): void {
+		branch.abort();
+		branch = new AbortController();
 		displayRegistry = ctx.modelRegistry;
 		// 分支切换/重入前先取消在飞后台作业,防止旧分支的轮次回写污染重建后的状态。
 		cancelAllJobs();
@@ -821,6 +825,7 @@ export default function (pi: ExtensionAPI) {
 		updateModeStatus(ctx);
 	});
 	pi.on("session_shutdown", () => {
+		branch.abort();
 		cancelAllJobs();
 		roles.clear();
 		subs.clear();
@@ -965,7 +970,8 @@ export default function (pi: ExtensionAPI) {
 	): { model: Model<Api>; error?: undefined } | { model?: undefined; error: string } {
 		const wanted = spec.trim();
 		if (!wanted) {
-			if (ctx.model) return { model: ctx.model };
+			const model = currentSessionModel(ctx);
+			if (model) return { model };
 			return { error: 'No active session model. Pass `model` as "provider/model-id" (see agent_list).' };
 		}
 		const slash = wanted.indexOf("/");
@@ -996,7 +1002,7 @@ export default function (pi: ExtensionAPI) {
 		| { model: Model<Api>; thinkingLevel: RoleThinkingLevel }
 		| { error: string } {
 		const resolved = resolveModel(ctx, spec);
-		const model = resolved.model ?? (allowLegacyFallback && requested === "default" ? ctx.model : undefined);
+		const model = resolved.model ?? (allowLegacyFallback && requested === "default" ? currentSessionModel(ctx) : undefined);
 		if (!model) return { error: resolved.error ?? "No model available." };
 		if (requested === "default") return { model, thinkingLevel: "default" };
 		const levels = getSupportedThinkingLevels(model);
@@ -1011,6 +1017,25 @@ export default function (pi: ExtensionAPI) {
 			.sort(compareModelRank)
 			.slice(0, MAX_MODEL_LISTING)
 			.map((m) => formatModelCard(m, capsMap));
+	}
+
+	function branchSignal(signal?: AbortSignal) {
+		return signal ? AbortSignal.any([signal, branch.signal]) : branch.signal;
+	}
+
+	// Readiness is not authorization. Check the live tool set and schemas after waiting.
+	function pendingRoleTools(ctx: ExtensionToolContext, names: readonly string[], signal: AbortSignal) {
+		if (!names.length) return;
+		const callable = new Set(ctx.tools.map(t => t.name));
+		const pending = pendingForTools(pi, names.filter(name => !callable.has(name)));
+		if (!pending.length) return;
+		return waitForTools(pi, pending, signal).then(status => {
+			if (signal.aborted || status === "cancelled") return "Tool discovery cancelled.";
+			if (workMode === "off") return "Agent mode is off.";
+			if (status !== "ready" && !names.every(name => ctx.tools.some(t => t.name === name))) {
+				return `Tool discovery ${status}: ${pending.map(p => p.namespace.name).join(", ")}`;
+			}
+		});
 	}
 
 	function resolveTools(ctx: ExtensionToolContext, names: string[]): { tools: Tool[]; error?: string } {
@@ -1121,6 +1146,7 @@ export default function (pi: ExtensionAPI) {
 				pushStep(agentTrace, { kind: "error", turn, text: errorMessage, timestamp: Date.now() });
 				break;
 			}
+			signal?.throwIfAborted();
 			messages.push(response);
 			addUsage(usage, response.usage);
 			pushStep(agentTrace, { kind: "assistant", turn, text: truncate(textOf(response), TRACE_OUTPUT_CHARS), timestamp: Date.now() });
@@ -1157,6 +1183,7 @@ export default function (pi: ExtensionAPI) {
 				break;
 			}
 			for (const call of calls) {
+				signal?.throwIfAborted();
 				toolCalls += 1;
 				pushStep(agentTrace, {
 					kind: "tool_call",
@@ -1218,8 +1245,8 @@ export default function (pi: ExtensionAPI) {
 	/** 角色 agent 的模型:角色配置优先,缺省回退会话模型。 */
 	function optsModel(ctx: ExtensionToolContext, spec?: string): Model<Api> {
 		const resolved = resolveModel(ctx, spec ?? "");
-		if (resolved.model) return resolved.model;
-		if (ctx.model) return ctx.model;
+		const model = resolved.model ?? currentSessionModel(ctx);
+		if (model) return model;
 		throw new Error(resolved.error ?? "no model available");
 	}
 
@@ -1329,9 +1356,10 @@ export default function (pi: ExtensionAPI) {
 	async function runRound(
 		params: RunRoundParams,
 		ctx: ExtensionToolContext,
-		signal: AbortSignal | undefined,
+		callerSignal: AbortSignal | undefined,
 		onUpdate: ((partial: AgentToolResult<ToolDetails>) => void) | undefined,
 	): Promise<AgentToolResult<ToolDetails>> {
+		const signal = branchSignal(callerSignal);
 		const name = params.name.trim();
 		const sub = subs.get(name);
 		if (!sub) {
@@ -1347,7 +1375,8 @@ export default function (pi: ExtensionAPI) {
 			// -- 阶段 1:解析参与者 + 占位轮号(短锁,保证轮号唯一) ----------
 			const prep = await withLock(`${name}:commit`, async () => {
 				const current = subs.get(name);
-				if (!current) return { ok: false as const, error: `Sub-session "${name}" was discarded before the round started.` };
+				// A queued round belongs to the original desk, not its namesake after /tree.
+				if (current !== sub || signal?.aborted) return { ok: false as const, error: `Sub-session "${name}" was cancelled or replaced before the round started.` };
 				// finish→lock 窗口守卫:外层 status 检查到拿锁之间,子会话可能已被 subsession_finish 收尾;
 				// 已收尾的子会话不得再派发轮次(不写 context/assignments/轮号)。
 				if (current.status === "done") {
@@ -1415,7 +1444,7 @@ export default function (pi: ExtensionAPI) {
 			// 单个参与者执行封装:任何错误都降级为 error 贡献,不拖垮整轮。
 			const runOne = async (assignment: Assignment, sub0: SubSessionState): Promise<Outcome | null> => {
 				const role = roles.get(assignment.agent);
-				if (!role) return null;
+				if (!role || signal?.aborted || subs.get(name) !== snapshot) return null;
 				const instruction = buildInstruction(assignment, sub0);
 				// 预建 trace 并注册:runTurn 写入各阶段;异常时在此收尾,避免留下孤儿 running trace。
 				const agentTrace = registerTrace({
@@ -1429,6 +1458,17 @@ export default function (pi: ExtensionAPI) {
 					steps: [],
 				});
 				try {
+					// Restored roles can start before their servers reconnect. Bind the wait to
+					// the original role and desk, then resolve the model and permissions afresh.
+					const config = role.config;
+					const pending = pendingRoleTools(ctx, config.tools, signal);
+					if (pending) {
+						const error = await pending;
+						if (error) throw new Error(error);
+						signal.throwIfAborted();
+						if (subs.get(name) !== snapshot || roles.get(assignment.agent)?.config !== config)
+							throw new Error("Role or sub-session changed while waiting for tools.");
+					}
 					const target = resolveRoleModel(ctx, role.config.model, role.config.thinkingLevel, true);
 					if ("error" in target) throw new Error(target.error);
 					const systemPrompt = withModelIdentity(buildTurnPrompt(role, sub0, assignment), target.model);
@@ -1472,7 +1512,7 @@ export default function (pi: ExtensionAPI) {
 			} else {
 				// 串行:逐个执行;提示在本轮执行前构建,能看到前序 agent 的 desk 更新。
 				for (const assignment of participants) {
-					const outcome = await runOne(assignment, subs.get(name) ?? snapshot);
+					const outcome = await runOne(assignment, snapshot);
 					if (outcome) outcomes.push(outcome);
 				}
 			}
@@ -1483,8 +1523,8 @@ export default function (pi: ExtensionAPI) {
 				if (!current) return fail(`Sub-session "${name}" was discarded.`, { action: "subsession_run", traces: outcomes.map((o) => o.turn.trace) });
 				// 重建身份守卫:round 开始时持有的对象若已被 rebuild/discard+同名重建替换,
 				// 本轮贡献(含 abort 产生的 [error])不得写入重建后的新分支。
-				if (current !== snapshot) {
-					return fail(`Sub-session "${name}" was rebuilt/discarded mid-round; this round's contributions are not committed.`, {
+				if (current !== snapshot || signal.aborted || !outcomes.length) {
+					return fail(`Sub-session "${name}" was cancelled, replaced or has no remaining participants; this round's contributions are not committed.`, {
 						action: "subsession_run",
 						traces: outcomes.map((o) => o.turn.trace),
 					});
@@ -1516,10 +1556,12 @@ export default function (pi: ExtensionAPI) {
 					appendLog(current, entry);
 					appended.push(entry);
 					addUsage(roundUsage, turn.usage);
-					addUsage(role.usage, turn.usage);
-					role.runs += 1;
-					role.updatedAt = Date.now();
-					persist({ op: "role_stats", name: role.config.name, runs: role.runs, usage: role.usage });
+					if (roles.get(assignment.agent) === role) {
+						addUsage(role.usage, turn.usage);
+						role.runs += 1;
+						role.updatedAt = Date.now();
+						persist({ op: "role_stats", name: role.config.name, runs: role.runs, usage: role.usage });
+					}
 					digest.push(
 						`[${role.config.name}${assignment.lead ? " · lead" : ""}${assignment.focus ? ` · ${assignment.focus}` : ""}] ${turn.turns} turn(s), ${turn.toolCalls} tool call(s), stop:${turn.stopReason}, ${formatUsage(turn.usage)}\n${truncate(entry.contribution, 2_000)}`,
 					);
@@ -1653,15 +1695,19 @@ export default function (pi: ExtensionAPI) {
 			maxTurns: Type.Optional(Type.Number({ description: `Max model turns per work round (default ${DEFAULT_MAX_TURNS}, cap ${MAX_TURNS_CAP}).` })),
 		}),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-		execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+		execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
 			const name = params.name.trim();
 			if (!name) return fail("agent_create: `name` must not be empty.", { action: "agent_create" });
+			const toolNames = (params.tools ?? []).map((tool) => tool.trim()).filter(Boolean);
+			const active = branchSignal(signal);
+			const pending = !roles.has(name) && pendingRoleTools(ctx, toolNames, active);
+			const error = pending && await pending;
+			if (error || active.aborted) return fail(error || "Role creation cancelled.", { action: "agent_create" });
 			if (roles.has(name)) {
 				return fail(`Role "${name}" already exists. Use agent_update to change it or pick another name.`, { action: "agent_create" });
 			}
 			const resolved = resolveRoleModel(ctx, params.model ?? "", params.thinkingLevel);
 			if ("error" in resolved) return fail(resolved.error, { action: "agent_create" });
-			const toolNames = (params.tools ?? []).map((tool) => tool.trim()).filter(Boolean);
 			const { error: toolError } = resolveTools(ctx, toolNames);
 			if (toolError) return fail(toolError, { action: "agent_create" });
 			const now = Date.now();
@@ -1707,16 +1753,25 @@ export default function (pi: ExtensionAPI) {
 			maxTurns: Type.Optional(Type.Number({ description: "Replacement maxTurns." })),
 		}),
 		annotations: { readOnlyHint: false, idempotentHint: true },
-		execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-			const role = roles.get(params.name.trim());
+		execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+			const name = params.name.trim();
+			const role = roles.get(name);
 			if (!role) {
 				return fail(`No role named "${params.name}". Existing: ${[...roles.keys()].join(", ") || "(none)"}`, { action: "agent_update" });
+			}
+			const toolNames = params.tools?.map((tool) => tool.trim()).filter(Boolean);
+			const config = role.config;
+			const active = branchSignal(signal);
+			const pending = toolNames && pendingRoleTools(ctx, toolNames, active);
+			const error = pending && await pending;
+			if (error || active.aborted) return fail(error || "Role update cancelled.", { action: "agent_update" });
+			if (pending) {
+				if (roles.get(name)?.config !== config) return fail(`Role "${name}" changed while waiting for tools.`, { action: "agent_update" });
 			}
 			const patch: Partial<RoleConfig> = {};
 			if (params.description !== undefined) patch.description = params.description.trim();
 			if (params.systemPrompt !== undefined) patch.systemPrompt = params.systemPrompt;
-			if (params.tools !== undefined) {
-				const toolNames = params.tools.map((tool) => tool.trim()).filter(Boolean);
+			if (toolNames) {
 				const { error: toolError } = resolveTools(ctx, toolNames);
 				if (toolError) return fail(toolError, { action: "agent_update" });
 				patch.tools = toolNames;
@@ -2129,11 +2184,12 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// 先收拢该子会话在飞的后台轮:确保合成纳入全部已完成成果,且收尾后不再被写入。
+			const active = branchSignal(signal);
 			await drainJobsFor(name);
 
 			return withLock(name, async () => {
 				const current = subs.get(name);
-				if (!current) return fail(`Sub-session "${name}" was discarded.`, { action: "subsession_finish" });
+				if (current !== sub || active.aborted) return fail(`Sub-session "${name}" was cancelled or replaced.`, { action: "subsession_finish" });
 				if (current.status === "done" && current.result !== undefined) {
 					return ok(renderResult(current), {
 						action: "subsession_finish",
@@ -2162,7 +2218,7 @@ export default function (pi: ExtensionAPI) {
 							systemPrompt: withModelIdentity(prompt, model),
 							messages: [{ role: "user", content: "请综合以上子会话的产出,严格按照规定的格式输出。", timestamp: Date.now() }],
 						},
-						{ signal },
+						{ signal: active },
 					);
 					addUsage(usage, response.usage);
 					if (response.stopReason === "error") {
@@ -2177,8 +2233,8 @@ export default function (pi: ExtensionAPI) {
 
 				// 重建身份守卫:合成是长 await,期间 rebuild/discard+同名重建后,
 				// 不得把旧分支的结果/经验 append 到重建后的新分支(参照 round 守卫的写法与措辞)。
-				if (subs.get(name) !== current) {
-					return fail(`Sub-session "${name}" was rebuilt/discarded mid-finish; its result is not committed.`, {
+				if (subs.get(name) !== current || active.aborted) {
+					return fail(`Sub-session "${name}" was cancelled or replaced mid-finish; its result is not committed.`, {
 						action: "subsession_finish",
 					});
 				}

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Message } from '@earendil-works/pi-ai';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { withModelIdentity } from '../model-identity.ts';
+import { currentSessionModel, withModelIdentity } from '../model-identity.ts';
 import { actionToolset, type ActionRuntime } from './session-tools.ts';
 import { ActionCatalog } from './tool-catalog.ts';
 import { checkBag, type Bag, type Resolved } from './contract.ts';
@@ -44,7 +44,7 @@ export async function invokeTemplate(
 		const forwarded = src.length === 1 && dst.length === 1 ? { [dst[0]]: inputs[src[0]] } : inputs;
 		return checkBag(forwarded, node.outputs, ctx.cwd);
 	}
-	const model = ctx.model;
+	const model = currentSessionModel(ctx);
 	if (!model) throw fail('no current Pi model');
 	if (!node.template?.trim()) throw fail('missing template');
 

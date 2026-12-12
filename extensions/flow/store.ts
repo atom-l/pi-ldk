@@ -33,7 +33,7 @@ function directory(path: string): boolean {
 	throw new Error(`Not a directory (symlinks are not followed): ${path}`);
 }
 /** Pi resolves project settings from the host cwd, not /wd, shell cwd, or the path of a resumed transcript. */
-export function rootFor(ctx: ExtensionContext): string {
+export function rootFor(ctx: Pick<ExtensionContext, 'cwd'>): string {
 	const project = resolve(ctx.cwd, '.pi');
 	return directory(project) ? project : resolve(getAgentDir());
 }

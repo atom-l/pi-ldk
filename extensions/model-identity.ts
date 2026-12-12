@@ -1,4 +1,12 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+/** A catalog refresh can change template capabilities without replacing the session's model object. */
+export function currentSessionModel(ctx: ExtensionContext) {
+  const selected = ctx.model;
+  if (!selected) return undefined;
+  return ctx.modelRegistry.find?.(selected.provider, selected.id) ?? selected;
+}
 
 // Catalog strings are display data, including when supplied by a remote provider.
 function inlineLabel(value: string): string {
