@@ -15,7 +15,7 @@ import {
 	type TUI,
 	type KeybindingsManager,
 } from '@earendil-works/pi-tui';
-import { markdownSourceFrame } from '../markdown-editor/editor.ts';
+import { invalidateMarkdownSource, markdownSourceFrame } from '../markdown-editor/editor.ts';
 import { type Draft, FORM_LABEL, MAX_TEXT_LENGTH } from './model.ts';
 
 type Page = 'question' | 'preview' | 'confirm' | 'reset';
@@ -377,7 +377,10 @@ export function createReplyUI(
 				: lines;
 		},
 		invalidate() {
-			editor?.invalidate();
+			if (editor) {
+				editor.invalidate();
+				invalidateMarkdownSource(editor);
+			}
 			cachedPreview = undefined;
 		},
 	};
