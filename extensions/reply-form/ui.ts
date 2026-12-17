@@ -61,6 +61,8 @@ export function createReplyUI(
 	autocompleteProvider?: AutocompleteProvider,
 ): Component & Focusable {
 	const { questions, title } = draft.form;
+	// A conditional form can show just one question and still needs its preview.
+	const singleQuestion = questions.length === 1;
 	const escapeLabel = presentation?.escapeLabel ?? '手写';
 	const color = (name: ThemeColor) => (s: string) => theme.fg(name, s);
 	const editorTheme: EditorTheme = {
@@ -160,7 +162,10 @@ export function createReplyUI(
 		}
 		// A held or released shortcut must not accept or dismiss a second dialog.
 		const escape = matchesKey(data, Key.escape);
-		const requestSubmit = matchesKey(data, Key.shift('enter'));
+		const tab = matchesKey(data, Key.tab);
+		const previewKey = matchesKey(data, Key.ctrl('p'));
+		const requestSubmit = matchesKey(data, Key.shift('enter')) ||
+			(singleQuestion && page === 'question' && (tab || previewKey));
 		const enter = matchesKey(data, Key.enter);
 		if (
 			isKeyRelease(data) ||
@@ -213,8 +218,8 @@ export function createReplyUI(
 			else if (matchesKey(data, Key.end)) offset = Number.MAX_SAFE_INTEGER;
 			return;
 		}
-		if (matchesKey(data, Key.ctrl('p'))) return showPreview();
-		if (matchesKey(data, Key.tab)) {
+		if (previewKey) return showPreview();
+		if (tab) {
 			const next = adjacent(1);
 			if (next !== undefined) question(next);
 			else showPreview();
@@ -287,9 +292,12 @@ export function createReplyUI(
 		const heading = inPreview
 			? '提交预览'
 			: `${FORM_LABEL}  ${progress} · ${kindLabels[q.kind]} · ${q.required ? '建议作答' : '选填'}`;
+		const navigation = singleQuestion
+			? 'Tab / Ctrl+P / Shift+Enter 进入确认'
+			: `Tab ${position === visible.length ? '预览' : '下一题'} · Shift+Tab 上一题 · Ctrl+P 预览 · Shift+Enter 提交`;
 		const footer = inPreview
 			? `↑↓ 滚动 · Shift+Tab 回改 · Shift+Enter 提交 · Ctrl+R 重填 · Esc ${escapeLabel}`
-			: `${editor ? 'Enter 换行' : '↑↓ 移动 · 空格选择 · 退格清空'} · Tab ${position === visible.length ? '预览' : '下一题'} · Shift+Tab 上一题 · Ctrl+P 预览 · Shift+Enter 提交 · Ctrl+R 重填 · Esc ${escapeLabel}`;
+			: `${editor ? 'Enter 换行' : '↑↓ 移动 · 空格选择 · 退格清空'} · ${navigation} · Ctrl+R 重填 · Esc ${escapeLabel}`;
 		let header = fg('accent', heading),
 			help = fg('muted', footer);
 		const warning = notice ? fg('warning', notice) : [];
@@ -310,12 +318,8 @@ export function createReplyUI(
 		// Don't let wrapped key hints push the answer off a small screen.
 		if (header.length + help.length + editorLines.length + warning.length + 7 > tui.terminal.rows) {
 			header = [theme.fg('accent', inPreview ? '提交预览' : `${progress} ${kindLabels[q.kind]}`)];
-			help = [
-				theme.fg(
-					'muted',
-					inPreview ? `Shift+Enter 提交 · ↑↓ 滚动 · Esc ${escapeLabel}` : `Shift+Enter 提交 · Tab 继续 · Esc ${escapeLabel}`,
-				),
-			];
+			const shortcut = singleQuestion ? 'Tab 进入确认' : `Shift+Enter 提交 · ${inPreview ? '↑↓ 滚动' : 'Tab 继续'}`;
+			help = [theme.fg('muted', `${shortcut} · Esc ${escapeLabel}`)];
 		}
 		let body: string[] = [],
 			anchor = 0;
