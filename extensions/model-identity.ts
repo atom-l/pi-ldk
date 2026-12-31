@@ -1,7 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-/** A catalog refresh can change template capabilities without replacing the session's model object. */
+/** A catalog refresh can change supported levels without replacing the session's model object. */
 export function currentSessionModel(ctx: ExtensionContext) {
   const selected = ctx.model;
   if (!selected) return undefined;
@@ -9,7 +9,7 @@ export function currentSessionModel(ctx: ExtensionContext) {
 }
 
 // Catalog strings are display data, including when supplied by a remote provider.
-function inlineLabel(value: string): string {
+export function inlineLabel(value: string): string {
   return JSON.stringify(value).slice(1, -1).replace(/[<>\u007f-\u009f\u2028\u2029]/gu,
     ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }

@@ -28,7 +28,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 | 无头时不提供 | 仍然可用 |
 |---|---|
 | `/term`、`/terminal`、`/md`、美化底栏、`ask_form` | 模型归属、循环保护、工作目录恢复和 `/wd <路径>` |
-| 会话选择、删除、合并菜单，Flow 工作台/看板，`flow_ask_form`、`/agent-trace` 和 `/atrace` | 新建会话、Flow 定义/运行/状态工具、子会话与经验工具 |
+| 会话选择、删除、合并菜单，Flow 工作台/看板，`flow_ask_form`、`/agent-models`、`/agent-trace` 和 `/atrace` | 新建会话、Flow 定义/运行/状态工具、子会话与经验工具 |
 | 图片和 MCP 的交互式选择器 | `generate_image`、已配置的 MCP 工具、显式参数操作 |
 
 - **单次任务**：`pi -p '总结当前项目'` 的 stdout 是最终助手文本；普通澄清直接用文字，不尝试向 stdin 读取表单。脚本需要工具结果或命令回执时用 JSON 模式，例如 `pi --mode json '/mcp-adapter list'`；在 `entry_appended` 中读取 `entry.customType === "mcp-adapter-result"` 的 `entry.data.servers`，不要解析 stderr。纯斜杠命令在 `-p` 下可能没有助手文本。
@@ -213,22 +213,44 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 | 选角色 | `agent_list` 查模型和角色，`agent_create` 建角色，`agent_update` 改配置，`agent_discard` 释放。 |
 | 给任务 | `subsession_create` 设置 `task`、`context` 和 `assignments`；`subsession_run` 可多轮工作，角色用 `desk_update` 写共享桌面。 |
 | 看进度 | `subsession_get` 查看 `summary` / `desk` / `log` / `result`。用户可展开工具结果或用 `/agent-trace`（`/atrace`）看内部调用记录，trace 不作为正文发给模型。 |
-| 收尾 | `subsession_finish` 返回**结果和额外信息**（方法、异常、经验）并沉淀记忆。合成模型优先级：`synthesisModel` → lead 角色模型（没设 lead 则取首个指派角色）→ 会话模型。`subsession_discard` 释放桌面并取消其在途后台作业。 |
+| 收尾 | `subsession_finish` 返回**结果和额外信息**（方法、异常、经验）并沉淀记忆。普通任务合成沿用 lead 的档位（未设 lead 则取首个指派角色，无角色时用默认档），独立复核通过后用默认档整理。可在创建或收尾时用 `synthesisModel` 指定，收尾时的选择优先。`subsession_discard` 释放桌面并取消其在途后台作业。 |
 | 复用经验 | `insight_recall` 按 `query` 检索，可用 `kinds`、`limit`、`detail` 筛选；`insight_add` 手工记录。相关经验也可在后续任务开始时自动召回，不调用模型检索。 |
 
 ### 工作模式
 
 `/agent-mode`（`/amode`）可选择模式，也可直接传 `auto`（默认，按复杂度拆分）、`agent`（积极协作）或 `off`（隐藏并拦截角色和子会话工具，不禁 `insight_*`）。模式显示在底栏，随分支恢复。
 
-`subsession_run` 默认依次执行角色和轮次，并等待结果。三个开关独立：`parallelAgents:true` 并行同轮角色；`concurrentRounds:true` 允许同一子会话多轮重叠；`background:true` 立即返回作业 ID，稍后用 `subsession_probe {"job":"job-1","wait":30}` 收取（`wait` 最多 300 秒）。依赖前一轮发现时保持串行。
+`subsession_run` 默认依次执行角色和轮次，并等待结果。三个开关独立：`parallelAgents:true` 并行同轮角色；`concurrentRounds:true` 允许同一子会话多轮重叠；`background:true` 立即返回作业 ID，稍后用 `subsession_probe {"job":"job-1","wait":30}` 收取（`wait` 最多 300 秒）。依赖前一轮发现时保持串行。每个扩展实例同时最多运行 4 个角色或合成请求，其中 Pro 最多 2 个。仅使用 `read`、`grep`、`find`、`ls`、`desk_update` 或不用工具的角色可以并行；带 `bash`、写入或其他工具的角色一次只运行一个，可以与只读工作并行。角色不能直接调用角色管理和子会话工具。
 
-### 模型能力评分
+### Pro 与 Flash
 
-`models.json` 的模型条目可加 `"capabilities":{"代码能力":92,"速度":75}`：维度自定、1–100 分；`modelOverrides` 按维度覆盖同名值。`agent_list` 列出能力评分及该模型在 Pi 中支持的 `thinkingLevel`。选档以交付质量优先，不假设每个模型都有 `high` 或 `off`。
+在终端输入 `/agent-models`，分别为 **Pro**（专家、高成本）和 **Flash**（快速、低成本）选择模型。也可以用 `/agent-models Pro 提供商/模型ID` 直接绑定，或用 `/agent-models Flash clear` 解除绑定。设置保存在 Pi 的 agent 目录下，不改变主会话模型。无头模式也可直接配置 `~/.pi/agent/ldk-agent-models.json`（使用 `--agent-dir` 时以指定目录为准）：
 
-模型菜单用 `preset`、`hf cache` 等标签区分变体。按显示名选模时，同一提供商的同名模型优先选唯一最低 `rank`；排名相同或跨提供商重名时，请指定完整 `provider/model-id`。
+```json
+{
+  "Pro": "my-provider/expert-model",
+  "Flash": "my-provider/fast-model"
+}
+```
 
-`agent_create` / `agent_update` 可指定角色档位。llama.cpp 模型的可用档位以目录刷新后的 `agent_list` 为准。换模型时，旧档位不兼容才需同时换档，或传 `"default"` 清除覆盖。新角色不指定档位时走默认调用方式，不自动继承主会话档位。角色工具续轮沿用该轮档位，不影响主会话、其他角色、最终合成或 `maxTurns`。
+请替换为 Pi 中可用的完整模型 ID。未绑定时，两档临时共用当前会话模型；只绑定一档时，仅该档可用。新角色默认选 Flash，只绑定 Pro 时默认选 Pro。绑定失效时会报错，不会擅自改用其他模型。新建角色保存档位，重新绑定从下一轮生效；旧角色指定的模型不在两档内时，用 `agent_update` 重新选档。
+
+`auto` 和 `agent` 模式下，主会话只为角色和合成选择 `Pro` 或 `Flash`，不限制角色数量：
+
+- **Flash 先做**：检索、局部改动、复现问题、运行测试等有明确验收方法的工作。独立任务可并行，避免同时写同一文件。
+- **Pro 主导**：涉及架构取舍、高风险变更或难以验证的判断时，先定边界和验收标准，再把明确的部分交给 Flash。证据冲突或修正后仍失败时，带着复现步骤、已尝试的方法和失败结果交给 Pro 复核。不按票数决定，也不要求每个任务都用两档。
+
+`agent_list` 显示两档的绑定、支持的思考等级和默认值。默认遵循 Pi 对目标模型的设置，不沿用主会话临时切换的等级。主会话可用 `agent_create` / `agent_update` 的 `thinkingLevel` 覆盖，传 `"default"` 恢复默认；换档时默认清除原覆盖。合成可在创建或收尾时单独指定 `synthesisThinkingLevel`，不继承角色的覆盖。
+
+### 独立复核
+
+常规工作优先用测试验收。对高风险修改或需要独立复核的任务，在 `subsession_create` 设置 `verification: "independent"`，只先指派生产者。按以下顺序调用 `subsession_run`：
+
+1. **产出**：默认 `phase: "work"`。让生产者提供产物位置、测试结果和复现步骤。Pro 解决关键取舍后，可用 `agent_update` 切回 Flash 实施。
+2. **复核**：设置 `phase: "verify"`，用 `agents` 明确指定未参与产出的其他角色。复核者只能用 `read`、`grep`、`find`、`ls` 或不用工具。回复首行写 `PASS: 检查及证据`、`FAIL: 反例` 或 `BLOCKED: 缺少的证据`。
+3. **纠正**：出现 `FAIL` 必须先回到工作轮修正；证据不足则补证后重验。最新复核轮所有参与者都通过后，才可 `subsession_finish`。重新开工会使旧结论失效。用 `subsession_get` 查看进度。
+
+独立复核允许同轮并行，不允许轮次重叠。独立指不同角色，不保证不同底层模型。系统检查流程和结论格式，不能代替主会话核实证据，也不监控外部文件变更。网络、权限和配置错误应先排障，不要反复换模型重试。
 
 ### 生命周期与持久化
 
