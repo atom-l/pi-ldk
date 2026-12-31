@@ -43,7 +43,7 @@ import { AgentScheduler, needsWriter } from "./scheduler.ts";
 import { endPhase, newVerification, phaseError, reviewSummary, startPhase, verificationInstruction, type Phase, type Verification } from "./verification.ts";
 import { matchesKey, Text, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { withModelIdentity } from "../model-identity.ts";
+import { inlineLabel, withModelIdentity } from "../model-identity.ts";
 import { childDeclarationError } from "../mcp-declaration.ts";
 import { pendingForTools, waitForTools } from "../pending-tools.ts";
 import { headlessReceipt, onMode } from "../mode.ts";
@@ -92,6 +92,7 @@ interface AgentTrace {
 	agent: string;
 	label: string;
 	model: string;
+	proReason?: string;
 	status: "running" | "done" | "error";
 	startedAt: number;
 	endedAt?: number;
@@ -178,7 +179,11 @@ function workModeSection(mode: WorkMode): string {
 // 类型
 // ---------------------------------------------------------------------------
 
-const tierParam = (description: string) => Type.Optional(Type.Enum(["Pro", "Flash"] as const, { type: "string", description }));
+const tierParam = (description: string) => Type.Optional(Type.Enum(["Flash", "Pro"] as const, { type: "string", description }));
+const proReasonParam = Type.Optional(Type.String({
+	maxLength: 500,
+	description: "Required when choosing Pro with both tiers available. Briefly identify the expert decision, independent review, or concrete failed check. Omit for Flash.",
+}));
 const roleThinkingParam = Type.Optional(Type.String({
 	description: 'Normally omit for the selected model’s own default. Override with a level in agent_list, or "default" to clear.',
 }));
@@ -406,6 +411,7 @@ function renderTraceSteps(
 			tr.status === "running" ? theme.fg("warning", "运行中") : tr.status === "error" ? theme.fg("error", "error") : theme.fg("success", "done");
 		lines.push(theme.fg("toolTitle", theme.bold(`━━ ${tr.label} · ${tr.agent} ━━`)));
 		lines.push(theme.fg("dim", `  model ${displayModel(tr.model)} · sub ${tr.sub} #${tr.round} · ${status} ${elapsed.toFixed(1)}s`));
+		if (tr.proReason) lines.push(theme.fg("dim", `  Pro: ${inlineLabel(oneLine(tr.proReason, 200))}`));
 		let shown = 0;
 		for (const step of tr.steps) {
 			if (shown++ >= TRACE_RENDER_STEPS) {
@@ -800,11 +806,6 @@ export default function (pi: ExtensionAPI) {
 
 	// -- 模型 / 工具解析 -----------------------------------------------------
 
-	function leadTier(assignments: Assignment[]): string | undefined {
-		const lead = assignments.find(a => a.lead) ?? assignments[0];
-		return lead && roles.get(lead.agent)?.config.model;
-	}
-
 	function branchSignal(signal?: AbortSignal) {
 		return signal ? AbortSignal.any([signal, branch.signal]) : branch.signal;
 	}
@@ -1131,6 +1132,7 @@ export default function (pi: ExtensionAPI) {
 	interface RunRoundParams {
 		name: string;
 		phase: Phase;
+		proReason?: string;
 		instruction: string;
 		agents?: string[];
 		maxTurnsPerAgent?: number;
@@ -1190,6 +1192,14 @@ export default function (pi: ExtensionAPI) {
 				}
 				const invalid = phaseError(current.verification, params.phase, names, agent => configs.get(agent)!.tools);
 				if (invalid) return { ok: false as const, error: invalid };
+				// Validate before mutating the desk or starting any worker in a mixed round.
+				const routes = modelRoutes(pi, ctx);
+				for (const config of configs.values()) {
+					const target = routes.resolve(config.model, "default", true);
+					if ("error" in target) continue; // runOne reports unavailable bindings per role.
+					const missing = routes.requireReason(target.tier, params.proReason);
+					if (missing) return { ok: false as const, error: `${config.name}: ${missing}` };
+				}
 				const participants: Assignment[] = names.map(agent => current.assignments.find(a => a.agent === agent) ?? { agent });
 				const added = participants.filter(a => !current.assignments.includes(a));
 				if (current.verification) {
@@ -1269,11 +1279,15 @@ export default function (pi: ExtensionAPI) {
 					signal.throwIfAborted();
 					if (workMode === "off" || subs.get(name) !== snapshot || snapshot.status !== "open" || roles.get(assignment.agent)?.config !== config)
 						throw new Error("Role or sub-session changed while queued.");
-					const target = modelRoutes(pi, ctx).resolve(config.model, config.thinkingLevel, true);
+					const routes = modelRoutes(pi, ctx);
+					const target = routes.resolve(config.model, config.thinkingLevel, true);
 					if ("error" in target) throw new Error(target.error);
+					const missing = routes.requireReason(target.tier, params.proReason);
+					if (missing) throw new Error(missing);
 					if (initial.tier !== target.tier || modelKey(initial.model) !== modelKey(target.model)) throw new Error("Model binding changed while queued; retry the round.");
 					agentTrace.model = modelKey(target.model);
-					const prompt = buildTurnPrompt(role, sub0, assignment, target.tier, params.phase);
+					const prompt = buildTurnPrompt(role, sub0, assignment, target.tier, params.phase, routes.flashAvailable);
+					if (target.tier === "Pro" && params.proReason?.trim()) agentTrace.proReason = params.proReason.trim();
 					const systemPrompt = withModelIdentity(prompt, target.model);
 					const turn = await runTurn(
 						{
@@ -1488,7 +1502,7 @@ export default function (pi: ExtensionAPI) {
 		promptGuidelines: [
 			"Split large tasks by creating a sub-session (subsession_create) whose context space holds the task context, then assign role agents to it — do not dispatch tasks straight to agents.",
 			"Roles carry fixed context (knowledge, perspective) and a chosen model; reuse roles across sub-sessions and discard what is no longer needed.",
-			"Use Flash for bounded, verifiable work; Pro for hard decisions, high-impact changes or unresolved evidence. Prefer model defaults. See <session_agents_models> for handoffs.",
+			"Flash first for investigation, coding, tests and summaries, even on complex projects. Use Pro only for a specific expert need. Reassess each round and switch back to Flash for execution. See <session_agents_models>.",
 			"When a sub-session finishes, keep both the result and the extra info; recall them later with insight_recall when related work comes up.",
 		],
 		description: `Create a reusable role agent: a persona with its own fixed context (knowledge, viewpoint, working style) and its own underlying model. Roles do not receive tasks directly — assign them to a sub-session (subsession_create / subsession_run), where they collaborate on a shared desk. Give each role a narrow scope, an output contract and a user-configured tier.`,
@@ -1498,7 +1512,8 @@ export default function (pi: ExtensionAPI) {
 			systemPrompt: Type.String({
 				description: "The role's fixed context: expertise, perspective, working style, output contract. Becomes the role's system prompt in every sub-session turn.",
 			}),
-			model: tierParam('Flash for fast, bounded work (default); Pro for expert judgment. If only Pro is configured, it is the default.'),
+			model: tierParam('Default Flash for frontline work, including debugging and implementation. Pro only for a specific expert need, or when it is the only configured tier.'),
+			proReason: proReasonParam,
 			thinkingLevel: roleThinkingParam,
 			context: Type.Optional(Type.String({ description: "Extra fixed context for the role (reference material, conventions)." })),
 			tools: Type.Optional(
@@ -1523,6 +1538,8 @@ export default function (pi: ExtensionAPI) {
 			const routes = modelRoutes(pi, ctx);
 			const resolved = routes.resolve(params.model, params.thinkingLevel);
 			if ("error" in resolved) return fail(resolved.error, { action: "agent_create" });
+			const missing = routes.requireReason(resolved.tier, params.proReason);
+			if (missing) return fail(missing, { action: "agent_create" });
 			const { error: toolError } = resolveTools(ctx, toolNames);
 			if (toolError) return fail(toolError, { action: "agent_create" });
 			const now = Date.now();
@@ -1560,7 +1577,8 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			name: Type.String({ description: "Existing role name." }),
 			description: Type.Optional(Type.String({ description: "New one-line description." })),
-			model: tierParam('Switch this role to Pro or Flash for subsequent rounds.'),
+			model: tierParam('Switch back to Flash after expert decisions. Choose Pro only for a specific hard problem.'),
+			proReason: proReasonParam,
 			thinkingLevel: roleThinkingParam,
 			systemPrompt: Type.Optional(Type.String({ description: "Replacement fixed context / system prompt." })),
 			appendContext: Type.Optional(Type.String({ description: "Additional fixed context appended to the role." })),
@@ -1598,6 +1616,8 @@ export default function (pi: ExtensionAPI) {
 				const requested = params.thinkingLevel ?? (changed ? "default" : config.thinkingLevel ?? "default");
 				const resolved = routes.resolve(params.model ?? config.model, requested, params.model === undefined);
 				if ("error" in resolved) return fail(resolved.error, { action: "agent_update" });
+				const missing = params.model !== undefined && routes.requireReason(resolved.tier, params.proReason);
+				if (missing) return fail(missing, { action: "agent_update" });
 				patch.model = resolved.tier;
 				patch.thinkingLevel = requested === "default" ? "default" : resolved.thinkingLevel;
 			}
@@ -1713,7 +1733,8 @@ export default function (pi: ExtensionAPI) {
 				),
 			),
 			verification: Type.Optional(Type.Enum(["independent"] as const, { type: "string", description: 'Use independent for high-risk or contested work. Requires work then a separate read-only verify round before finish. Omit for routine tasks.' })),
-			synthesisModel: tierParam('Final synthesis tier. Independent review defaults to Flash (Pro if only Pro is bound). Otherwise uses the lead or first assigned role’s tier, then the default tier.'),
+			synthesisModel: tierParam('Default Flash regardless of lead (Pro when only Pro is bound). Reserve Pro for unresolved expert judgment.'),
+			proReason: proReasonParam,
 			synthesisThinkingLevel: roleThinkingParam,
 		}),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -1735,8 +1756,11 @@ export default function (pi: ExtensionAPI) {
 			}
 			let synthesisThinkingLevel: Effort | undefined;
 			if (params.synthesisModel !== undefined || params.synthesisThinkingLevel !== undefined) {
-				const resolved = modelRoutes(pi, ctx).resolve(params.synthesisModel ?? (params.verification ? undefined : leadTier(assignments)), params.synthesisThinkingLevel, params.synthesisModel === undefined);
+				const routes = modelRoutes(pi, ctx);
+				const resolved = routes.resolve(params.synthesisModel, params.synthesisThinkingLevel);
 				if ("error" in resolved) return fail(resolved.error, { action: "subsession_create" });
+				const missing = routes.requireReason(resolved.tier, params.proReason);
+				if (missing) return fail(missing, { action: "subsession_create" });
 				if (params.synthesisThinkingLevel && params.synthesisThinkingLevel !== "default") synthesisThinkingLevel = resolved.thinkingLevel;
 			}
 			const now = Date.now();
@@ -1774,6 +1798,7 @@ export default function (pi: ExtensionAPI) {
 		description: `Run one collaboration round in a sub-session. Each participating role agent works on the shared desk — seeing the task context, the desk state and the other agents' contributions — and posts its contribution; use desk notes to add context mid-flight. Agents not yet assigned are assigned automatically. Scheduling is yours to choose: parallelAgents runs this round's agents concurrently, concurrentRounds lets this round overlap with other rounds of the same sub-session (default both off = serial), and background returns immediately with a job id instead of blocking (collect later with subsession_probe). Different sub-sessions can also run as parallel tool calls. Returns a digest of each contribution plus the desk state. Iterate rounds with different instructions until the task is done, then call subsession_finish.`,
 		parameters: Type.Object({
 			name: Type.String({ description: "Sub-session name." }),
+			proReason: Type.Optional(Type.String({ maxLength: 500, description: 'Required EACH round including any Pro role when both tiers are available. State the remaining expert need, or dispatch only Flash agents.' })),
 			phase: Type.Optional(Type.Enum(["work", "verify"] as const, { type: "string", description: 'Default work. For independent verification, use verify with explicit, different read-only agents. All must report PASS: evidence. Fix FAIL in work, then verify again.' })),
 			instruction: Type.String({ description: "What this round should achieve (the shared round instruction for participating agents)." }),
 			agents: Type.Optional(
@@ -1820,6 +1845,7 @@ export default function (pi: ExtensionAPI) {
 			const roundParams: RunRoundParams = {
 				name,
 				phase,
+				proReason: params.proReason,
 				instruction: params.instruction,
 				agents: params.agents,
 				maxTurnsPerAgent: params.maxTurnsPerAgent,
@@ -1997,6 +2023,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			name: Type.String({ description: "Sub-session name." }),
 			synthesisModel: tierParam('Override synthesis for this finish. Use Flash for consolidation of verified facts, Pro only for unresolved judgment.'),
+			proReason: proReasonParam,
 			synthesisThinkingLevel: roleThinkingParam,
 			guidance: Type.Optional(Type.String({ description: "Extra guidance for the synthesis (emphasis, format, what to highlight in extras)." })),
 		}),
@@ -2031,11 +2058,18 @@ export default function (pi: ExtensionAPI) {
 				if (current.verification && current.verification.status !== "passed") {
 					return fail(reviewSummary(current.verification), { action: "subsession_finish", subsession: summarizeSub(current) });
 				}
-				// Verified facts need consolidation, not a second expert decision.
-				const stored = current.synthesisModel ?? (current.verification ? undefined : leadTier(current.assignments));
+				// An expert lead does not imply an expert is needed for consolidation.
+				const stored = current.synthesisModel;
 				const spec = params.synthesisModel ?? stored;
-				const effort = params.synthesisThinkingLevel ?? (spec === stored ? current.synthesisThinkingLevel : undefined);
-				const resolve = () => modelRoutes(pi, ctx).resolve(spec, effort, params.synthesisModel === undefined);
+				const resolve = () => {
+					const routes = modelRoutes(pi, ctx);
+					const changed = spec !== undefined && spec !== (stored ?? routes.defaultTier);
+					const effort = params.synthesisThinkingLevel ?? (changed ? undefined : current.synthesisThinkingLevel);
+					const target = routes.resolve(spec, effort, params.synthesisModel === undefined);
+					if ("error" in target || params.synthesisModel === undefined) return target;
+					const missing = routes.requireReason(target.tier, params.proReason);
+					return missing ? { error: missing } : target;
+				};
 				const initial = resolve();
 				if ("error" in initial) return fail(initial.error, { action: "subsession_finish" });
 				const usage = emptyUsage();
@@ -2442,10 +2476,12 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
-	function buildTurnPrompt(role: RoleState, sub: SubSessionState, assignment: Assignment, tier: Target["tier"], phase: Phase): string {
+	function buildTurnPrompt(role: RoleState, sub: SubSessionState, assignment: Assignment, tier: Target["tier"], phase: Phase, flashAvailable: boolean): string {
 		const parts: string[] = [role.config.systemPrompt.trim(), tier === "Flash"
 			? "Flash：只执行分配范围内的工作，报告可复核的证据和未通过项。遇到超出范围的决策或持续失败，记录复现步骤与阻塞点并交回，不自行扩大范围。"
-			: "Pro：聚焦关键决策、约束与失败模式，按验收标准核查证据并给出可执行的结论。区分已验证事实与假设，不重复已验证的常规工作。"];
+			: flashAvailable
+				? "Pro：聚焦专家难点，区分事实与假设。不确定性消除后给出方案、修改边界、验收方法，交回 Flash 执行；仅在任务明确要求且难点不可拆时直接实施。"
+				: "Pro：当前只有一档可用，完成分配的判断或执行任务，报告证据和剩余风险。"];
 		if (sub.verification && phase === "work") parts.push("本轮负责产出或修正，不能自行签署独立复核。上次复核记录：\n" + sub.verification.evidence.join("\n"));
 		if (role.contexts.length > 0) parts.push(`## 角色补充上下文\n${role.contexts.join("\n\n---\n\n")}`);
 		parts.push(

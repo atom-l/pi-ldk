@@ -213,7 +213,7 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 | 选角色 | `agent_list` 查模型和角色，`agent_create` 建角色，`agent_update` 改配置，`agent_discard` 释放。 |
 | 给任务 | `subsession_create` 设置 `task`、`context` 和 `assignments`；`subsession_run` 可多轮工作，角色用 `desk_update` 写共享桌面。 |
 | 看进度 | `subsession_get` 查看 `summary` / `desk` / `log` / `result`。用户可展开工具结果或用 `/agent-trace`（`/atrace`）看内部调用记录，trace 不作为正文发给模型。 |
-| 收尾 | `subsession_finish` 返回**结果和额外信息**（方法、异常、经验）并沉淀记忆。普通任务合成沿用 lead 的档位（未设 lead 则取首个指派角色，无角色时用默认档），独立复核通过后用默认档整理。可在创建或收尾时用 `synthesisModel` 指定，收尾时的选择优先。`subsession_discard` 释放桌面并取消其在途后台作业。 |
+| 收尾 | `subsession_finish` 返回**结果和额外信息**（方法、异常、经验）并沉淀记忆。合成默认用 Flash（仅绑定 Pro 时用 Pro），不继承 lead 的档位。可在创建或收尾时用 `synthesisModel` 指定，收尾时的选择优先。`subsession_discard` 释放桌面并取消其在途后台作业。 |
 | 复用经验 | `insight_recall` 按 `query` 检索，可用 `kinds`、`limit`、`detail` 筛选；`insight_add` 手工记录。相关经验也可在后续任务开始时自动召回，不调用模型检索。 |
 
 ### 工作模式
@@ -237,8 +237,10 @@ pi -e git:github.com/atom-l/pi-ldk            # 仅本次试用，不改 setting
 
 `auto` 和 `agent` 模式下，主会话只为角色和合成选择 `Pro` 或 `Flash`，不限制角色数量：
 
-- **Flash 先做**：检索、局部改动、复现问题、运行测试等有明确验收方法的工作。独立任务可并行，避免同时写同一文件。
-- **Pro 主导**：涉及架构取舍、高风险变更或难以验证的判断时，先定边界和验收标准，再把明确的部分交给 Flash。证据冲突或修正后仍失败时，带着复现步骤、已尝试的方法和失败结果交给 Pro 复核。不按票数决定，也不要求每个任务都用两档。
+- **Flash 优先**：阅读、排查未知问题、编码、调试、测试、初审和整理默认交给 Flash。按当前子任务选档，不因项目大、涉及核心模块或根因未知就选 Pro。
+- **Pro 按需介入**：用于具体架构取舍、高风险判断、证据冲突、指定的专家复核或不可拆的技术难点。主会话与 Pro 同模型时优先自己判断，避免重复分析。难点解决后用 `agent_update` 切回 Flash，或用 `agents` 只派执行角色。
+
+两档可用时，创建或更新角色显式选 `model: "Pro"`、创建或收尾显式选 `synthesisModel: "Pro"`，以及每个含 Pro 的 `subsession_run` 都要提供 `proReason`，简述本次的专家需求，例如“裁决两种互斥的数据迁移方案”。轮次理由不沿用上一轮，可在 `/agent-trace` 查看。仅 Pro 可用时无需理由。
 
 `agent_list` 显示两档的绑定、支持的思考等级和默认值。默认遵循 Pi 对目标模型的设置，不沿用主会话临时切换的等级。主会话可用 `agent_create` / `agent_update` 的 `thinkingLevel` 覆盖，传 `"default"` 恢复默认；换档时默认清除原覆盖。合成可在创建或收尾时单独指定 `synthesisThinkingLevel`，不继承角色的覆盖。
 
